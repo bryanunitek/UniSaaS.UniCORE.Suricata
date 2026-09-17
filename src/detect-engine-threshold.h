@@ -30,6 +30,7 @@
 
 void ThresholdInit(void);
 void ThresholdDestroy(void);
+void ThresholdRegisterGlobalCounters(void);
 
 uint32_t ThresholdsExpire(const SCTime_t ts);
 
@@ -39,7 +40,8 @@ int PacketAlertThreshold(const DetectEngineCtx *, DetectEngineThreadCtx *,
         const DetectThresholdData *, Packet *, const Signature *, PacketAlert *);
 
 void ThresholdListFree(void *ptr);
-void ThresholdCacheThreadFree(void);
+
+int ThresholdCacheThreadInit(DetectEngineThreadCtx *);
 
 void FlowThresholdVarFree(void *ptr);
 

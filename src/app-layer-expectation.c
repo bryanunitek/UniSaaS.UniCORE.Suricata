@@ -188,6 +188,7 @@ static ExpectationList *AppLayerExpectationRemove(IPPair *ipp,
 {
     CIRCLEQ_REMOVE(&exp_list->list, exp, entries);
     AppLayerFreeExpectation(exp);
+    IPPairDecrUsecnt(ipp);
     SC_ATOMIC_SUB(expectation_count, 1);
     exp_list->length--;
     if (exp_list->length == 0) {
@@ -258,8 +259,10 @@ int AppLayerExpectationCreate(Flow *f, int direction, Port src, Port dst,
         }
     } else {
         exp_list = SCCalloc(1, sizeof(*exp_list));
-        if (exp_list == NULL)
+        if (exp_list == NULL) {
+            IPPairRelease(ipp);
             goto error;
+        }
         exp_list->length = 0;
         CIRCLEQ_INIT(&exp_list->list);
         CIRCLEQ_INSERT_HEAD(&exp_list->list, exp, entries);

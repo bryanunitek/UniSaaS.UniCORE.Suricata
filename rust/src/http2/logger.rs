@@ -37,6 +37,7 @@ fn log_http2_headers<'a>(
     common: &mut HashMap<HeaderName, &'a Vec<u8>>,
 ) -> Result<(), JsonError> {
     let mut logged_headers = HashSet::new();
+    let mut has_auth = false;
     for block in blocks {
         // delay js.start_object() because we skip suplicate headers
         match block.error {
@@ -66,7 +67,11 @@ fn log_http2_headers<'a>(
                         "user-agent" => {
                             common.insert(HeaderName::UserAgent, &block.value);
                         }
-                        "host" => {
+                        ":authority" => {
+                            has_auth = true;
+                            common.insert(HeaderName::Host, &block.value);
+                        }
+                        "host" if !has_auth => {
                             common.insert(HeaderName::Host, &block.value);
                         }
                         "content-length" => {
@@ -127,7 +132,7 @@ fn log_http2_frames(frames: &[HTTP2Frame], js: &mut JsonBuilder) -> Result<bool,
                 js.start_object()?;
                 js.set_string(
                     "settings_id",
-                    &format!("SETTINGS{}", &e.id.to_string().to_uppercase()),
+                    &format!("SETTINGS{}", e.id.to_string().to_uppercase()),
                 )?;
                 js.set_uint("settings_value", e.value as u64)?;
                 js.close()?;

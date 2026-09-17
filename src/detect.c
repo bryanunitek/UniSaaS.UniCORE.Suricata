@@ -685,6 +685,12 @@ static uint8_t DetectRunApplyPacketPolicy(const DetectEngineCtx *de_ctx,
         const bool final)
 {
     DEBUG_VALIDATE_BUG_ON(de_ctx->fw_policies == NULL);
+    /* Accept ARP packets if configured, overriding default drop policy */
+    if (de_ctx->fw_accept_arp && PacketIsARP(p)) {
+        SCLogDebug("packet %" PRIu64 ": accept ARP per config fw_accept_arp", p->pcap_cnt);
+        p->action |= ACTION_ACCEPT;
+        return p->action;
+    }
     const struct DetectFirewallPolicy *pol = &de_ctx->fw_policies->pkt[policy];
     if (pol->action & ACTION_DROP) {
         SCLogDebug(
@@ -2570,6 +2576,13 @@ static void DetectRunTx(ThreadVars *tv,
                 PrefilterPostRuleMatch(det_ctx, scratch->sgh, p, f);
 
                 uint32_t prev_array_idx = array_idx;
+
+                /* Check if there is room for the pmq results before appending them. */
+                const uint32_t needed = array_idx + det_ctx->pmq.rule_id_array_cnt;
+                if (!(RuleMatchCandidateTxArrayHasSpace(det_ctx, needed))) {
+                    RuleMatchCandidateTxArrayExpand(det_ctx, needed);
+                }
+
                 for (uint32_t j = 0; j < det_ctx->pmq.rule_id_array_cnt; j++) {
                     const Signature *ts = de_ctx->sig_array[det_ctx->pmq.rule_id_array[j]];
                     if (ts->app_inspect != NULL) {

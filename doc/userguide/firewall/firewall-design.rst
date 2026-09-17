@@ -62,7 +62,7 @@ Application layer tables
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 If applayer is available, rules from the following tables apply. The tables for the
-application layer are per app layer protocol and per protocol state. e.g. ``http:request_line``.
+application layer are per app layer protocol and per protocol state. e.g. ``http1:request_line``.
 
 
 .. table::
@@ -121,6 +121,14 @@ alert
 ``alert`` is not available as a primary firewall action, but can be used as a secondary
 action in firewall rules. The effect will be the creation of an alert event when the
 firewall rule matches.
+
+config
+~~~~~~
+
+``config`` is a primary firewall action used to apply the setting of the ``config``
+rule keyword when the rule matches, see :doc:`../rules/config`.
+The ``config`` action does not issue a verdict for the packet or the flow, so the
+other tables are still evaluated. It is not available as a secondary action.
 
 Multi action rules
 ~~~~~~~~~~~~~~~~~~
@@ -327,28 +335,66 @@ of :ref:`engine analysis<config:engine-analysis>`.
 Default policies
 ================
 
-Each hook has a default policy. By default ``packet:filter`` enforces a ``drop:packet`` policy and the
-``app:filter`` hooks applies ``drop:flow``.
+Each hook has a default policy applied to traffic that no firewall rule handled.
+By default ``packet.filter`` enforces ``drop:packet``, ``packet.pre-flow`` and
+``packet.pre-stream`` enforce ``accept:hook``, and every ``app`` hook enforces
+``drop:flow``.
 
-The policies can be configured in ``firewall`` block in the config.
-
-Example for ``packet:filter``, to use reject instead of drop::
-
-    firewall:
-      policies:
-        packet-filter: [ "reject:packet" ]
-
-
-Example for DNS::
+Defaults are configured in the ``firewall.policies`` block. A ``default-policy``
+for any hook may be given at several levels and the most specific present
+setting wins::
 
     firewall:
       policies:
-        dns:
-          request-started: ["accept:hook"]
+        default-policy: ["accept:hook"]     # global fallback (all hooks)
+        packet:
+          default-policy: ["drop:packet"]   # fallback for packet hooks
+          filter:     ["reject:packet"]
+          pre-flow:   ["accept:hook"]
+          pre-stream: ["accept:hook"]
+        app:
+          default-policy: ["drop:flow"]     # fallback for all app hooks
+          dns:
+            default-policy: ["drop:flow"]   # fallback for dns hooks
+            request-started: ["accept:hook"]
+            # Drop and alert on all DNS requests that are not allowed in
+            # firewall.rules.
+            request-complete: ["drop:flow", "alert"]
+            # Accept all responses.
+            response-started: ["accept:tx"]
 
-          # Drop and alert on all DNS requests that are not allowed in
-          # firewall.rules.
-          request-complete: ["drop:flow", "alert"]
+Precedence:
 
-          # Accept all responses.
-          response-started: ["accept:tx"]
+* packet hook: ``packet.<hook>`` > ``packet.default-policy`` >
+  ``policies.default-policy`` > built-in (``drop:packet`` or ``accept:hook``)
+* app hook: ``app.<proto>.<hook>`` > ``app.<proto>.default-policy`` >
+  ``app.default-policy`` > ``policies.default-policy`` > built-in (``drop:flow``)
+
+An action scope must be valid for the hook it is applied to. For example,
+defining ``accept:tx`` as a global default policy will fail to start Suricata,
+because ``packet`` policies do not accept ``tx``.
+Cover such hooks with a more specific setting so the incompatible default never
+reaches them.
+
+
+ARP handling in bridge mode
+---------------------------
+
+When running Suricata in bridge mode with a default deny policy, ARP packets are dropped by the
+default ``packet.filter`` policy. In Suricata 8.0.x ARP detection is not available, so ARP
+rules cannot be created. A global option can be used to automatically accept ARP packets
+without requiring an explicit firewall rule for ARP.
+
+The option is::
+
+    firewall:
+      policies:
+        accept-arp: yes
+
+When ``accept-arp`` is enabled, ARP packets are accepted regardless of the default packet
+filter policy. The default is ``no`` to preserve the existing deny-by-default behaviour.
+
+This is a minimal, non-intrusive backport for the 8.0.x stable branch. In the main branch ARP
+detection is available and ARP can be accepted via explicit rules, e.g.:
+
+    accept:packet arp:all any any -> any any (sid:1;)

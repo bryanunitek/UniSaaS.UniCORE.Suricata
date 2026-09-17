@@ -172,7 +172,7 @@ impl JsonBuilder {
     // Reset the builder to its initial state, without losing
     // the current capacity.
     pub fn reset(&mut self) {
-        self.buf.truncate(0);
+        self.buf.clear();
         self.state.clear();
         match self.init_type {
             Type::Array => {
@@ -482,6 +482,10 @@ impl JsonBuilder {
         Ok(self)
     }
 
+    fn is_valid_key(&mut self, key: &str) -> bool {
+        !key.as_bytes().iter().any(|&b| ESCAPED[b as usize] != 0)
+    }
+
     /// Set a key and string value type on an object.
     #[inline(always)]
     pub fn set_string(&mut self, key: &str, val: &str) -> Result<&mut Self, JsonError> {
@@ -497,9 +501,14 @@ impl JsonBuilder {
                 return Err(JsonError::InvalidState);
             }
         }
-        self.push('"')?;
-        self.push_str(key)?;
-        self.push_str("\":")?;
+        if self.is_valid_key(key) {
+            self.push('"')?;
+            self.push_str(key)?;
+            self.push_str("\":")?;
+        } else {
+            self.encode_string(key)?;
+            self.push(':')?;
+        }
         self.encode_string(val)?;
         Ok(self)
     }
@@ -1618,6 +1627,4 @@ static ESCAPED: [u8; 256] = [
     __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // F
 ];
 
-pub static HEX: [u8; 16] = [
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
-];
+pub static HEX: [u8; 16] = *b"0123456789abcdef";

@@ -932,6 +932,7 @@ app-layer:
       enabled: yes
       detection-ports:
         dp: 5900, 5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909
+      # max-string-length: 4 KB
     mqtt:
       enabled: yes
       # max-msg-length: 1 MiB
@@ -979,6 +980,10 @@ app-layer:
       stream-depth: 0
       # Maximum number of live PostgreSQL transactions per flow
       # max-tx: 1024
+      # Maximum number of responses per PGSQL transaction
+      # Accepted values: 21-64, (min 21 to accommodate a full Startup sequence
+      # of responses)
+      # max-responses: 64
     dcerpc:
       enabled: yes
       # Maximum number of live DCERPC transactions per flow
@@ -1150,10 +1155,11 @@ app-layer:
            # Two types: 'deflate', 'lzma', 'both' will decompress deflate and lzma
            # compress-depth:
            # Specifies the maximum amount of data to decompress,
-           # set 0 for unlimited.
+           # set 0 for unlimited. The maximum is 4294967282 bytes.
            # decompress-depth:
-           # Specifies the maximum amount of decompressed data to obtain,
-           # set 0 for unlimited.
+           # Specifies the maximum amount of decompressed data to obtain. The
+           # output buffer grows on demand up to this limit. Set 0 to use the
+           # default limit of 50 MB. The maximum is 2147483640 bytes.
            swf-decompression:
              enabled: no
              type: both
@@ -1852,6 +1858,9 @@ detect:
   thresholds:
     hash-size: 16384
     memcap: 16 MiB
+    # Settings for per thread threshold cache.
+    cache:
+      #max-entries: 256
 
   profiling:
     # Log the rules that made it past the prefilter stage, per packet

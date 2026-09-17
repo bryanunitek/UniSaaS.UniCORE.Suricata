@@ -21,7 +21,7 @@ use crate::dhcp::dhcp::*;
 use nom7::bytes::streaming::take;
 use nom7::combinator::verify;
 use nom7::number::streaming::{be_u16, be_u32, be_u8};
-use nom7::IResult;
+use nom7::{Err, IResult};
 
 pub struct DHCPMessage {
     pub header: DHCPHeader,
@@ -73,6 +73,7 @@ pub enum DHCPOptionWrapper {
     ClientId(DHCPOptClientId),
     TimeValue(DHCPOptTimeValue),
     Generic(DHCPOptGeneric),
+    Pad,
     End,
 }
 
@@ -80,6 +81,7 @@ pub struct DHCPOption {
     pub code: u8,
     pub data: Option<Vec<u8>>,
     pub option: DHCPOptionWrapper,
+    pub malformed: bool,
 }
 
 pub fn parse_header(i: &[u8]) -> IResult<&[u8], DHCPHeader> {
@@ -134,13 +136,19 @@ pub fn parse_clientid_option(i: &[u8]) -> IResult<&[u8], DHCPOption> {
                 htype: 1,
                 data: data.to_vec(),
             }),
+            malformed: false,
         },
     ))
 }
 
-pub fn parse_address_time_option(i: &[u8]) -> IResult<&[u8], DHCPOption> {
-    let (i, code) = be_u8(i)?;
-    let (i, _len) = be_u8(i)?;
+pub fn parse_address_time_option(i0: &[u8]) -> IResult<&[u8], DHCPOption> {
+    let (i, code) = be_u8(i0)?;
+    let (i, len) = be_u8(i)?;
+    if len != 4 {
+        let (i, mut opt) = parse_generic_option(i0)?;
+        opt.malformed = true;
+        return Ok((i, opt));
+    }
     let (i, seconds) = be_u32(i)?;
     Ok((
         i,
@@ -148,6 +156,7 @@ pub fn parse_address_time_option(i: &[u8]) -> IResult<&[u8], DHCPOption> {
             code,
             data: None,
             option: DHCPOptionWrapper::TimeValue(DHCPOptTimeValue { seconds }),
+            malformed: false,
         },
     ))
 }
@@ -164,6 +173,7 @@ pub fn parse_generic_option(i: &[u8]) -> IResult<&[u8], DHCPOption> {
             option: DHCPOptionWrapper::Generic(DHCPOptGeneric {
                 data: data.to_vec(),
             }),
+            malformed: false,
         },
     ))
 }
@@ -171,8 +181,17 @@ pub fn parse_generic_option(i: &[u8]) -> IResult<&[u8], DHCPOption> {
 // Parse a single DHCP option. When option 255 (END) is parsed, the remaining
 // data will be consumed.
 pub fn parse_option(i: &[u8]) -> IResult<&[u8], DHCPOption> {
-    let (_, opt) = be_u8(i)?;
+    let (rem, opt) = be_u8(i)?;
     match opt {
+        DHCP_OPT_PAD => Ok((
+            rem,
+            DHCPOption {
+                code: opt,
+                data: None,
+                option: DHCPOptionWrapper::Pad,
+                malformed: false,
+            },
+        )),
         DHCP_OPT_END => {
             // End of options case. We consume the rest of the data
             // so the parser is not called again. But is there a
@@ -184,6 +203,7 @@ pub fn parse_option(i: &[u8]) -> IResult<&[u8], DHCPOption> {
                     code,
                     data: Some(data.to_vec()),
                     option: DHCPOptionWrapper::End,
+                    malformed: false,
                 },
             ))
         }
@@ -200,11 +220,12 @@ pub fn parse_dhcp(input: &[u8]) -> IResult<&[u8], DHCPMessage> {
         Ok((rem, header)) => {
             let mut options = Vec::new();
             let mut next = rem;
-            let malformed_options = false;
+            let mut malformed_options = false;
             let mut truncated_options = false;
             loop {
                 match parse_option(next) {
                     Ok((rem, option)) => {
+                        malformed_options |= option.malformed;
                         let done = option.code == DHCP_OPT_END;
                         options.push(option);
                         next = rem;
@@ -212,8 +233,12 @@ pub fn parse_dhcp(input: &[u8]) -> IResult<&[u8], DHCPMessage> {
                             break;
                         }
                     }
-                    Err(_) => {
+                    Err(Err::Incomplete(_)) => {
                         truncated_options = true;
+                        break;
+                    }
+                    Err(Err::Error(_)) | Err(Err::Failure(_)) => {
+                        malformed_options = true;
                         break;
                     }
                 }
@@ -234,7 +259,6 @@ pub fn parse_dhcp(input: &[u8]) -> IResult<&[u8], DHCPMessage> {
 
 #[cfg(test)]
 mod tests {
-    use crate::dhcp::dhcp::*;
     use crate::dhcp::parser::*;
 
     #[test]

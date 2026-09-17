@@ -535,6 +535,12 @@ When ``relative`` is included, there must be a previous ``content`` or ``pcre`` 
 
 Note: if ``oper`` is ``/`` and the divisor is 0, there will never be a match on the ``byte_math`` keyword.
 
+Note: if ``oper`` is ``<<`` or ``>>`` and ``rvalue`` is 64 or greater, the result is 0.
+A rule that gives such an ``rvalue`` as a number still loads, with a warning, unless
+``byte_math`` is passed to ``--strict-rule-keywords``, which makes the rule fail to
+load instead. When ``rvalue`` names a variable the count is only known once the rule
+runs.
+
 The result can be stored in a result variable and referenced by
 other rule options later in the rule.
 
@@ -978,6 +984,11 @@ With that syntax, the result of the extraction will appear like ::
   }
 
 A combination of the extraction scopes can be combined.
+
+.. note:: A ``flow:`` capture needs a flow to store into. Some packets are
+   inspected without one -- ICMPv4 error messages, for example, or a packet
+   that could not be given a flow because the flow memcap was reached. Those
+   packets can still alert, but their ``flow:`` captures are dropped.
 
 It is also possible to extract key/value pair in the ``pkt`` scope.
 One capture would be the key, the second the value. The notation is similar to the last ::
