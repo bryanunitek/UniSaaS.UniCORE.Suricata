@@ -1020,7 +1020,8 @@ pub extern "C" fn SCDnsTxIsResponse(tx: &mut DNSTransaction) -> bool {
     tx.response.is_some()
 }
 
-pub(crate) unsafe extern "C" fn state_get_tx_data(
+#[no_mangle]
+pub unsafe extern "C" fn SCDnsTxGetTxData(
     tx: *mut std::os::raw::c_void,
 ) -> *mut AppLayerTxData {
     let tx = cast_pointer!(tx, DNSTransaction);
@@ -1214,6 +1215,19 @@ pub extern "C" fn SCDnsTxGetResponseFlags(tx: &mut DNSTransaction) -> u16 {
     return tx.rcode();
 }
 
+/// Get the DNS request header flags for a transaction, 0 when there is
+/// no request in the transaction. The recursion desired (RD) bit is
+/// copied into the response header (RFC 1035 4.1.1), but this accessor
+/// reports it from the request only: a response-only transaction
+/// reports false.
+#[no_mangle]
+pub extern "C" fn SCDnsTxGetRequestFlags(tx: &mut DNSTransaction) -> u16 {
+    match &tx.request {
+        Some(msg) => return msg.header.flags,
+        None => return 0,
+    }
+}
+
 pub(crate) unsafe extern "C" fn probe_udp(
     _flow: *const Flow, _dir: u8, input: *const u8, len: u32, rdir: *mut u8,
 ) -> AppProto {
@@ -1300,7 +1314,7 @@ pub unsafe extern "C" fn SCRegisterDnsUdpParser() {
         localstorage_free: None,
         get_tx_files: None,
         get_tx_iterator: Some(crate::applayer::state_get_tx_iterator::<DNSState, DNSTransaction>),
-        get_tx_data: state_get_tx_data,
+        get_tx_data: SCDnsTxGetTxData,
         get_state_data: dns_get_state_data,
         apply_tx_config: Some(apply_tx_config),
         flags: 0,
@@ -1347,7 +1361,7 @@ pub unsafe extern "C" fn SCRegisterDnsTcpParser() {
         localstorage_free: None,
         get_tx_files: None,
         get_tx_iterator: Some(crate::applayer::state_get_tx_iterator::<DNSState, DNSTransaction>),
-        get_tx_data: state_get_tx_data,
+        get_tx_data: SCDnsTxGetTxData,
         get_state_data: dns_get_state_data,
         apply_tx_config: Some(apply_tx_config),
         flags: APP_LAYER_PARSER_OPT_ACCEPT_GAPS,

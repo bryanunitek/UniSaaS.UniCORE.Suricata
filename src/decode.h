@@ -294,8 +294,10 @@ typedef struct PacketAlerts_ {
     PacketAlert drop;
 } PacketAlerts;
 
+struct Packet_;
 PacketAlert *PacketAlertCreate(void);
 void PacketAlertRecycle(PacketAlert *pa_array, uint16_t cnt);
+void PacketAlertDropReset(struct Packet_ *p);
 
 void PacketAlertFree(PacketAlert *pa);
 
@@ -1063,6 +1065,10 @@ typedef struct DecodeThreadVars_
     /* thread data for flow logging api: only used at forced
      * flow recycle during lookups */
     void *output_flow_thread_data;
+
+    /* Added at the end of the struct to preserve ABI. */
+    uint16_t counter_flow_elephant_toserver;
+    uint16_t counter_flow_elephant_toclient;
 
 } DecodeThreadVars;
 

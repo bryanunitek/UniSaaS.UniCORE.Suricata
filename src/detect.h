@@ -1287,6 +1287,14 @@ typedef struct SigJsonContent {
     char json_content[SIG_JSON_CONTENT_ITEM_LEN];
 } SigJsonContent;
 
+/* byte_extract/byte_math slot: the value, the "written this detect
+ * run" marker and the writing signature */
+typedef struct ByteVarSlot_ {
+    uint64_t value;
+    uint8_t set;
+    const Signature *writer;
+} ByteVarSlot;
+
 /**
   * Detection engine thread data.
   */
@@ -1324,8 +1332,13 @@ typedef struct DetectEngineThreadCtx_ {
      * prototype held by DetectEngineCtx. */
     SpmThreadCtx *spm_thread_ctx;
 
-    /* byte_* values */
-    uint64_t *byte_values;
+    /* byte_extract/byte_math slots: value + "written this detect run"
+     * marker + writing signature, cleared per run for the slots the run
+     * wrote; an unwritten slot reads as unset (nil) to scripts */
+    ByteVarSlot *byte_values;
+    /* highest slot index written this run, -1 if none; the per-run
+     * clear only walks up to it */
+    int32_t byte_values_max;
 
     SigJsonContent *json_content;
     uint8_t json_content_capacity;
@@ -1367,6 +1380,10 @@ typedef struct DetectEngineThreadCtx_ {
     bool tx_id_set;
     /** ID of the transaction currently being inspected. */
     uint64_t tx_id;
+    /** Transaction data of the transaction currently being inspected, as the
+     *  app-layer parser knows it (the flow's own transaction, not an inner one
+     *  handed to a keyword). Valid while tx_id_set is true. */
+    struct AppLayerTxData *tx_data;
     int64_t frame_id;
     uint64_t frame_inspect_progress; /**< used to set Frame::inspect_progress after all inspection
                                         on a frame is complete. */
@@ -1432,6 +1449,18 @@ typedef struct DetectEngineThreadCtx_ {
 
     /** stat of lua memory limit errors. */
     uint16_t lua_memory_limit_errors;
+
+    /** stats id for luaxform (transform) errors */
+    uint16_t lua_transform_errors;
+
+    /** stats id for luaxform blocked function counts */
+    uint16_t lua_transform_blocked_function_errors;
+
+    /** stats id for luaxform instruction limit errors */
+    uint16_t lua_transform_instruction_limit_errors;
+
+    /** stats id for luaxform memory limit errors */
+    uint16_t lua_transform_memory_limit_errors;
 
 #ifdef DEBUG
     uint64_t pkt_stream_add_cnt;
@@ -1731,6 +1760,8 @@ typedef struct SigGroupHead_ {
 #define SIGMATCH_SUPPORT_FIREWALL BIT_U16(12)
 /** keyword supporting setting an optional direction */
 #define SIGMATCH_SUPPORT_DIR BIT_U16(13)
+/** keyword cannot be used in td rules with firewall mode */
+#define SIGMATCH_BAN_TD_FIREWALL_MODE BIT_U16(14)
 
 enum DetectEngineTenantSelectors
 {

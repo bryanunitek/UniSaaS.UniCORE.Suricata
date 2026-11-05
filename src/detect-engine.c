@@ -2087,8 +2087,9 @@ uint8_t DetectEngineInspectGenericList(DetectEngineCtx *de_ctx, DetectEngineThre
 static bool DetectTxCompleted(
         Flow *f, void *txv, uint8_t flags, const DetectEngineAppInspectionEngine *engine)
 {
-    if (f->alproto == ALPROTO_DOH2 && engine->alproto == ALPROTO_DOH2) {
-        // the DNS tx from DetectGetInnerTx is always complete
+    if (f->alproto == ALPROTO_DOH2 && engine->alproto == ALPROTO_DNS) {
+        // A DNS engine on a DOH2 flow receives the inner DNS transaction
+        // from DetectGetInnerTx, which is always complete.
         return true;
     } // else
     return AppLayerParserGetStateProgress(f->proto, f->alproto, txv, flags) > engine->progress;
@@ -3435,9 +3436,10 @@ static TmEcode ThreadCtxDoInit (DetectEngineCtx *de_ctx, DetectEngineThreadCtx *
     /* Alert processing queue */
     AlertQueueInit(det_ctx);
 
-    /* byte_extract storage */
-    det_ctx->byte_values = SCMalloc(sizeof(*det_ctx->byte_values) *
-                                  (de_ctx->byte_extract_max_local_id + 1));
+    /* byte_extract/byte_math slots (value + written marker + writing
+     * signature); zeroed so an unwritten slot reads as unset */
+    det_ctx->byte_values =
+            SCCalloc((de_ctx->byte_extract_max_local_id + 1), sizeof(*det_ctx->byte_values));
     if (det_ctx->byte_values == NULL) {
         return TM_ECODE_FAILED;
     }
@@ -3562,6 +3564,21 @@ TmEcode DetectEngineThreadCtxInit(ThreadVars *tv, void *initdata, void **data)
     /* Register a counter for Lua memory limit errors. */
     det_ctx->lua_memory_limit_errors = StatsRegisterCounter("detect.lua.memory_limit_errors", tv);
 
+    /* Register counters for luaxform (transform) errors. */
+    det_ctx->lua_transform_errors = StatsRegisterCounter("transform.lua.errors", tv);
+
+    /* Register a counter for luaxform blocked function attempts. */
+    det_ctx->lua_transform_blocked_function_errors =
+            StatsRegisterCounter("transform.lua.blocked_function_errors", tv);
+
+    /* Register a counter for luaxform instruction limit errors. */
+    det_ctx->lua_transform_instruction_limit_errors =
+            StatsRegisterCounter("transform.lua.instruction_limit_errors", tv);
+
+    /* Register a counter for luaxform memory limit errors. */
+    det_ctx->lua_transform_memory_limit_errors =
+            StatsRegisterCounter("transform.lua.memory_limit_errors", tv);
+
     det_ctx->json_content = NULL;
     det_ctx->json_content_capacity = 0;
     det_ctx->json_content_len = 0;
@@ -3631,6 +3648,22 @@ DetectEngineThreadCtx *DetectEngineThreadCtxInitForReload(
         det_ctx->counter_firewall_discarded_alerts =
                 StatsRegisterCounter("firewall.discarded_alerts", tv);
     }
+    /* the lua counters are registered by the normal thread init; the
+     * reload and multi-tenant contexts build det_ctx directly and need
+     * them too (StatsRegisterCounter returns the existing id) */
+    det_ctx->lua_rule_errors = StatsRegisterCounter("detect.lua.errors", tv);
+    det_ctx->lua_blocked_function_errors =
+            StatsRegisterCounter("detect.lua.blocked_function_errors", tv);
+    det_ctx->lua_instruction_limit_errors =
+            StatsRegisterCounter("detect.lua.instruction_limit_errors", tv);
+    det_ctx->lua_memory_limit_errors = StatsRegisterCounter("detect.lua.memory_limit_errors", tv);
+    det_ctx->lua_transform_errors = StatsRegisterCounter("transform.lua.errors", tv);
+    det_ctx->lua_transform_blocked_function_errors =
+            StatsRegisterCounter("transform.lua.blocked_function_errors", tv);
+    det_ctx->lua_transform_instruction_limit_errors =
+            StatsRegisterCounter("transform.lua.instruction_limit_errors", tv);
+    det_ctx->lua_transform_memory_limit_errors =
+            StatsRegisterCounter("transform.lua.memory_limit_errors", tv);
 #ifdef PROFILING
     det_ctx->counter_mpm_list = StatsRegisterAvgCounter("detect.mpm_list", tv);
     det_ctx->counter_match_list = StatsRegisterAvgCounter("detect.match_list", tv);

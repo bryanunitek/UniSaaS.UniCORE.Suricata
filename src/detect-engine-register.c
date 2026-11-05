@@ -121,6 +121,7 @@
 #include "detect-flow.h"
 #include "detect-flow-age.h"
 #include "detect-flow-pkts.h"
+#include "detect-flow-elephant.h"
 #include "detect-requires.h"
 #include "detect-tcp-window.h"
 #include "detect-tcp-wscale.h"
@@ -328,6 +329,12 @@ static void PrintFeatureList(const SigTableElmt *e, char sep)
         if (prev == 1)
             printf("%c", sep);
         printf("supports firewall");
+        prev = 1;
+    }
+    if (flags & SIGMATCH_BAN_TD_FIREWALL_MODE) {
+        if (prev == 1)
+            printf("%c", sep);
+        printf("not supported in threat detection rules in firewall mode");
         prev = 1;
     }
     if (e->Transform) {
@@ -635,6 +642,7 @@ void SigTableSetup(void)
     DetectFlowBytesRegister();
     DetectFlowBytesToServerRegister();
     DetectFlowBytesToClientRegister();
+    DetectFlowElephantRegister();
     DetectRequiresRegister();
     DetectWindowRegister();
     DetectRpcRegister();

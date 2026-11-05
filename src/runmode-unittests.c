@@ -44,6 +44,7 @@
 #include "flow-manager.h"
 #include "flow-var.h"
 #include "flow-bit.h"
+#include "tm-threads.h"
 #include "pkt-var.h"
 
 #include "host.h"
@@ -106,6 +107,7 @@
 
 #include "util-streaming-buffer.h"
 #include "util-lua.h"
+#include "util-lua-common.h"
 #include "tm-modules.h"
 #include "tmqh-packetpool.h"
 #include "decode-chdlc.h"
@@ -201,6 +203,7 @@ static void RegisterUnittests(void)
     MagicRegisterTests();
     UtilMiscRegisterTests();
     ThreadingAffinityRegisterTests();
+    TmThreadsRegisterTests();
     DetectAddressTests();
     DetectProtoTests();
     DetectPortTests();
@@ -208,6 +211,7 @@ static void RegisterUnittests(void)
     SCAtomicRegisterTests();
     MemrchrRegisterTests();
     AppLayerUnittestsRegister();
+    SCLuaCommonRegisterTests();
     StreamingBufferRegisterTests();
     MacSetRegisterTests();
     FlowRateRegisterTests();

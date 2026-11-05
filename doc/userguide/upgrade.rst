@@ -34,6 +34,57 @@ also check all the new features that have been added but are not covered by
 this guide. Those features are either not enabled by default or require
 dedicated new configuration.
 
+Upgrading to 8.0.8
+------------------
+
+Major Changes
+~~~~~~~~~~~~~
+
+- Default value for ``app-layer.protocols.ftp.memcap`` when the value is not
+  specified in suricata.yaml is now 64 MiB instead of 0/unlimited. The limit
+  also covers FTP-DATA file buffering. An invalid value also keeps the 64 MiB
+  default. Set it to ``0`` to remove the limit.
+
+Default Changes
+~~~~~~~~~~~~~~~
+
+- ``http2`` default value for max-streams is now 256 (instead of 4096).
+- An absent configuration value for ``stream.reassembly.urgent.policy`` is now treated as ``oob`` instead of ``inline``.
+- An absent configuration value for ``stream.reassembly.urgent.oob-limit-policy`` is now treated as ``drop`` instead of ``inline``.
+- New setting ``app-layer.protocols.http2.brotli-memcap`` limits the memory
+  used for HTTP/2 brotli decompression, summed over all flows. The default is
+  256 MiB; previously there was no limit. When the limit is reached,
+  decompression of the affected stream stops and the
+  ``http2.failed_decompression`` event is raised.
+
+Other Changes
+~~~~~~~~~~~~~
+
+- ``ftp`` keeps at most 16 preliminary (``1xx``) responses per transaction
+  by default, set with ``max-preliminary-responses``. Past the limit, the
+  ``ftp.too_many_preliminary_responses`` event is raised. See
+  :ref:`suricata-yaml-configure-ftp`.
+- Lua rule scripts calling ``string.dump`` now raise an error, like the other blocked sandbox functions.
+- flowvar.register, flowint.register and bytevar.map are now init-only: calls outside init() fail, and over-limit registrations fail before adding a name store entry.
+- security.lua.max-bytes: 0 now means unlimited; previously the per-call cap equaled the steady usage and every non-zero allocation failed, silently disabling all Lua rules. A negative limit is now rejected at rule setup.
+- The base64 encode and decode functions now return binary-safe strings; results containing NUL bytes were previously truncated.
+- flow:app_layer_proto() now returns "unknown" for unknown application-layer protocols instead of nil.
+- A new transform.lua stats block (errors, blocked_function_errors, instruction_limit_errors, memory_limit_errors) is exposed in /stats and etc/schema.json, and transform failures log one rate-limited warning per script.
+- ``security.lua.max-bytes`` now also counts memory a Lua script keeps between
+  calls (globals, upvalues, cached tables), on top of its setup-time
+  footprint. Previously the limit was re-based on every call, so retained
+  memory was never counted. Scripts that accumulate state can now hit the
+  limit: the call fails, ``detect.lua.memory_limit_errors`` is incremented and
+  the rule does not match. Raise ``max-bytes`` for such scripts.
+
+EVE Changes
+~~~~~~~~~~~
+
+- NFS eve records are now logged in the flow direction, like SMB, HTTP and
+  DNS records: a record completed on a reply carries the client as
+  ``src_ip``/``src_port`` where earlier 8.0.x logged the packet's addresses.
+  Filters that matched responses on ``src_port 2049`` need ``dest_port 2049`` now.
+
 Upgrading to 8.0.7
 ------------------
 

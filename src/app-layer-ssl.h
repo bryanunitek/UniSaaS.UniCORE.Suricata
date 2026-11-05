@@ -206,6 +206,9 @@ typedef struct SSLStateConnp_ {
     uint8_t *sni;
     uint16_t sni_len;
 
+    uint8_t hs_hdr[4];  /**< handshake header */
+    uint8_t hs_hdr_len; /**< handshake header length */
+
     char *session_id;
 
     TAILQ_HEAD(, SSLCertsChain_) certs;

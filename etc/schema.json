@@ -2079,6 +2079,10 @@
                 "elephant": {
                     "type": "boolean"
                 },
+                "elephant_direction": {
+                    "type": "array",
+                    "description": "Direction(s) in which flow was found to be elephant"
+                },
                 "emergency": {
                     "type": "boolean"
                 },
@@ -6970,6 +6974,10 @@
                                         "opt_invalid_len": {
                                             "type": "integer"
                                         },
+                                        "opt_wscale_over_max": {
+                                            "description": "TCP option window scale had a value exceeding its maximum (14) and was clamped to it",
+                                            "type": "integer"
+                                        },
                                         "pkt_too_small": {
                                             "type": "integer"
                                         }
@@ -7492,6 +7500,14 @@
                         "elephant": {
                             "type": "integer",
                             "description": "Total number of elephant flows"
+                        },
+                        "elephant_toclient": {
+                            "type": "integer",
+                            "description": "Total number of elephant flows in toclient direction"
+                        },
+                        "elephant_toserver": {
+                            "type": "integer",
+                            "description": "Total number of elephant flows in toserver direction"
                         },
                         "emerg_mode_entered": {
                             "type": "integer",
@@ -8309,6 +8325,35 @@
                         "urgent_oob_data": {
                             "type": "integer",
                             "description": "Number of OOB bytes tracked in TCP urgent handling"
+                        }
+                    }
+                },
+                "transform": {
+                    "type": "object",
+                    "description": "Statistics related to the transform functions",
+                    "additionalProperties": false,
+                    "properties": {
+                        "lua": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "blocked_function_errors": {
+                                    "type": "integer",
+                                    "description": "Counter for Lua transform scripts failing due to blocked functions being called"
+                                },
+                                "errors": {
+                                    "type": "integer",
+                                    "description": "Errors encountered while running Lua transform functions"
+                                },
+                                "instruction_limit_errors": {
+                                    "type": "integer",
+                                    "description": "Count of Lua transform functions exceeding the instruction limit"
+                                },
+                                "memory_limit_errors": {
+                                    "type": "integer",
+                                    "description": "Count of Lua transform functions exceeding the memory limit"
+                                }
+                            }
                         }
                     }
                 },

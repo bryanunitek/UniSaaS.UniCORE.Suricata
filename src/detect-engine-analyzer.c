@@ -190,7 +190,7 @@ void EngineAnalysisFP(const DetectEngineCtx *de_ctx, const Signature *s, const c
         }
     }
 
-    FILE *fp = de_ctx->ea->rule_engine_analysis_fp;
+    FILE *fp = de_ctx->ea->fp_engine_analysis_fp;
     fprintf(fp, "== Sid: %u ==\n", s->id);
     fprintf(fp, "%s\n", line);
 
@@ -443,7 +443,10 @@ static int SetupRuleAnalyzer(DetectEngineCtx *de_ctx)
 
 static void CleanupFPAnalyzer(DetectEngineCtx *de_ctx)
 {
-    FILE *fp = de_ctx->ea->rule_engine_analysis_fp;
+    FILE *fp = de_ctx->ea->fp_engine_analysis_fp;
+    if (fp == NULL) {
+        return;
+    }
     fprintf(fp, "============\n"
                 "Summary:\n============\n");
 
@@ -459,15 +462,15 @@ static void CleanupFPAnalyzer(DetectEngineCtx *de_ctx)
                 (float)((double)f->tot / (float)f->cnt));
     }
 
-    fclose(de_ctx->ea->rule_engine_analysis_fp);
-    de_ctx->ea->rule_engine_analysis_fp = NULL;
+    fclose(de_ctx->ea->fp_engine_analysis_fp);
+    de_ctx->ea->fp_engine_analysis_fp = NULL;
 }
 
 static void CleanupRuleAnalyzer(DetectEngineCtx *de_ctx)
 {
-    if (de_ctx->ea->fp_engine_analysis_fp != NULL) {
-        fclose(de_ctx->ea->fp_engine_analysis_fp);
-        de_ctx->ea->fp_engine_analysis_fp = NULL;
+    if (de_ctx->ea->rule_engine_analysis_fp != NULL) {
+        fclose(de_ctx->ea->rule_engine_analysis_fp);
+        de_ctx->ea->rule_engine_analysis_fp = NULL;
     }
     if (de_ctx->ea->percent_re != NULL) {
         pcre2_code_free(de_ctx->ea->percent_re);
@@ -1005,6 +1008,26 @@ static void DumpMatches(RuleAnalyzer *ctx, SCJsonBuilder *js, const SigMatchData
                     SCJbAppendString(js, "closing");
                 SCJbClose(js); // phases
                 SCJbClose(js); // tcp_session
+                break;
+            }
+            case DETECT_FLOW_ELEPHANT: {
+                const uint8_t *dfd = (const uint8_t *)smd->ctx;
+                SCJbOpenObject(js, "flow_elephant");
+                switch (*dfd) {
+                    case DETECT_FLOW_TOSERVER:
+                        SCJbSetString(js, "dir", "toserver");
+                        break;
+                    case DETECT_FLOW_TOCLIENT:
+                        SCJbSetString(js, "dir", "toclient");
+                        break;
+                    case DETECT_FLOW_TOEITHER:
+                        SCJbSetString(js, "dir", "either");
+                        break;
+                    case DETECT_FLOW_TOBOTH:
+                        SCJbSetString(js, "dir", "both");
+                        break;
+                }
+                SCJbClose(js);
                 break;
             }
         }
