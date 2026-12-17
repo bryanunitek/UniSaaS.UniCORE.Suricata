@@ -2403,6 +2403,10 @@
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
+                            "error": {
+                                "description": "error when decoding a header block",
+                                "type": "string"
+                            },
                             "name": {
                                 "type": "string"
                             },
@@ -2427,6 +2431,10 @@
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
+                            "error": {
+                                "description": "error when decoding a header block",
+                                "type": "string"
+                            },
                             "name": {
                                 "type": "string"
                             },
@@ -6357,6 +6365,37 @@
                                 }
                             }
                         },
+                        "dpdk": {
+                            "type": "object",
+                            "description": "Statistics for the DPDK capture module",
+                            "additionalProperties": false,
+                            "properties": {
+                                "ierrors": {
+                                    "type": "integer",
+                                    "description": "Number of erroneous received packets reported by DPDK"
+                                },
+                                "imissed": {
+                                    "type": "integer",
+                                    "description": "Number of packets dropped by the NIC because receive buffers were unavailable"
+                                },
+                                "no_mbufs": {
+                                    "type": "integer",
+                                    "description": "Number of RX packet-buffer allocation failures reported by DPDK"
+                                },
+                                "segmented_drops": {
+                                    "type": "integer",
+                                    "description": "Number of packets received in segmented mbufs that were dropped without processing, excluding those counted in segmented_too_large"
+                                },
+                                "segmented_too_large": {
+                                    "type": "integer",
+                                    "description": "Number of packets received in segmented mbufs that were dropped as larger than the maximum packet size"
+                                },
+                                "shared_mbuf_drops": {
+                                    "type": "integer",
+                                    "description": "Number of packets dropped because their mbuf is shared and cannot be written to: modified packets dropped instead of transmitted, and packets in a non-segmented mbuf that could not be copied for inspection"
+                                }
+                            }
+                        },
                         "errors": {
                             "type": "integer",
                             "description": "Number of Suricata errors reported while reading capture module"
@@ -6369,6 +6408,18 @@
                         },
                         "kernel_packets": {
                             "type": "integer"
+                        },
+                        "packets": {
+                            "type": "integer",
+                            "description": "Number of received packets plus receive errors reported by the DPDK capture module"
+                        },
+                        "rx_errors": {
+                            "type": "integer",
+                            "description": "Total DPDK missed packets, erroneous received packets, and RX packet-buffer allocation failures"
+                        },
+                        "tx_errors": {
+                            "type": "integer",
+                            "description": "Number of packet transmission errors reported by DPDK"
                         }
                     }
                 },
@@ -6597,6 +6648,10 @@
                                     "type": "object",
                                     "additionalProperties": false,
                                     "properties": {
+                                        "ipv4_emb_addr_mismatch": {
+                                            "type": "integer",
+                                            "description": "Number of ICMPv4 errors not sent to the source of the embedded packet"
+                                        },
                                         "ipv4_trunc_pkt": {
                                             "type": "integer",
                                             "description": "Number of truncated packets for ICMPv4"
@@ -7900,6 +7955,10 @@
                                     "description":
                                             "Number of packets dropped due to applayer memcap"
                                 },
+                                "capture_error": {
+                                    "type": "integer",
+                                    "description": "Number of packets the capture method dropped before inspection because it could not receive or forward them in full"
+                                },
                                 "decode_error": {
                                     "type": "integer",
                                     "description":
@@ -8200,6 +8259,10 @@
                         "reassembly_overlap_different_data": {
                             "type": "integer"
                         },
+                        "reassembly_region_limit": {
+                            "description": "Insert refused because the streaming buffer region size limit was reached",
+                            "type": "integer"
+                        },
                         "reassembly_segment_before_base_seq": {
                             "type": "integer"
                         },
@@ -8207,6 +8270,10 @@
                             "type": "integer"
                         },
                         "reassembly_urgent_oob_limit_reached": {
+                            "type": "integer"
+                        },
+                        "reassembly_urgent_oob_not_kept": {
+                            "description": "Urgent pointer not taken out of band because data at or above the octet it aims at is already stored",
                             "type": "integer"
                         },
                         "rst_but_no_session": {
@@ -8246,6 +8313,10 @@
                         "active_sessions": {
                             "type": "integer"
                         },
+                        "asymmetric_sessions": {
+                            "type": "integer",
+                            "description": "Number of TCP sessions verdicted as one-sided traffic (whether or not stream.async-oneside is enabled). As these are decremented if the other side of the session is seen, the delta can be a negative number if eve types.stats.deltas: yes."
+                        },
                         "insert_data_normal_fail": {
                             "type": "integer"
                         },
@@ -8283,6 +8354,10 @@
                             "type": "integer"
                         },
                         "reassembly_memuse": {
+                            "type": "integer"
+                        },
+                        "reassembly_region_cap": {
+                            "description": "Number of inserts refused because the streaming buffer region size limit was reached",
                             "type": "integer"
                         },
                         "rst": {
@@ -8372,7 +8447,62 @@
         },
         "stream_tcp": {
             "type": "object",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "properties": {
+                "session": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "TCP session state",
+                    "properties": {
+                        "client": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "State of the stream from client to server",
+                            "properties": {
+                                "sb_region_data": {
+                                    "type": "integer",
+                                    "description": "Contiguous data in the main region of the streaming buffer, relative to its start"
+                                },
+                                "sb_region_defer": {
+                                    "type": "integer",
+                                    "description": "Consumed bytes a deferred slide has not compacted out of the main region yet"
+                                },
+                                "sb_region_size": {
+                                    "type": "integer",
+                                    "description": "Allocated size of the main region of the streaming buffer"
+                                },
+                                "sb_tracked": {
+                                    "type": "integer",
+                                    "description": "Bytes tracked in all regions of the streaming buffer"
+                                }
+                            }
+                        },
+                        "server": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "State of the stream from server to client",
+                            "properties": {
+                                "sb_region_data": {
+                                    "type": "integer",
+                                    "description": "Contiguous data in the main region of the streaming buffer, relative to its start"
+                                },
+                                "sb_region_defer": {
+                                    "type": "integer",
+                                    "description": "Consumed bytes a deferred slide has not compacted out of the main region yet"
+                                },
+                                "sb_region_size": {
+                                    "type": "integer",
+                                    "description": "Allocated size of the main region of the streaming buffer"
+                                },
+                                "sb_tracked": {
+                                    "type": "integer",
+                                    "description": "Bytes tracked in all regions of the streaming buffer"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         },
         "suricata_version": {
             "type": "string"
@@ -8412,7 +8542,8 @@
                     "type": "boolean"
                 },
                 "tc_max_regions": {
-                    "type": "integer"
+                    "type": "integer",
+                    "description": "Peak number of reassembly regions this server direction held"
                 },
                 "tc_urgent_oob_data": {
                     "type": "integer",
@@ -8432,7 +8563,8 @@
                     "type": "boolean"
                 },
                 "ts_max_regions": {
-                    "type": "integer"
+                    "type": "integer",
+                    "description": "Peak number of reassembly regions this client direction held"
                 },
                 "ts_urgent_oob_data": {
                     "type": "integer",

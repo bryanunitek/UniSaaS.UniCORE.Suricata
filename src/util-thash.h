@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2024 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -136,6 +136,9 @@ typedef struct THashDataConfig_ {
     uint32_t (*DataSize)(void *);
 } THashConfig;
 
+/** memcap used when none is configured */
+#define THASH_DEFAULT_MEMCAP 33554432
+
 #define THASH_DATA_SIZE(ctx) (sizeof(THashData) + (ctx)->config.data_size)
 
 typedef struct THashTableContext_ {
@@ -202,5 +205,7 @@ int THashRemoveFromHash (THashTableContext *ctx, void *data);
 void THashConsolidateMemcap(THashTableContext *ctx);
 void THashDataMoveToSpare(THashTableContext *ctx, THashData *h);
 uint32_t THashExpire(THashTableContext *ctx, const SCTime_t ts);
+
+void THashRegisterTests(void);
 
 #endif /* SURICATA_THASH_H */

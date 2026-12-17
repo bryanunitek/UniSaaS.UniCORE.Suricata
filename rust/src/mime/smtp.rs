@@ -23,6 +23,7 @@ use digest::generic_array::{typenum::U16, GenericArray};
 use digest::Digest;
 use digest::Update;
 use md5::Md5;
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::os::raw::c_uchar;
 
@@ -45,6 +46,21 @@ impl Default for MimeSmtpParserState {
 pub struct MimeHeader {
     pub name: Vec<u8>,
     pub value: Vec<u8>,
+    // the value was cut at the limit, and the long value event raised
+    truncated: bool,
+    // the decoder reads this header: until it is processed, its value is
+    // kept up to MIME_PROCESSED_HEADER_VALUE_MIN even past the stored limit
+    to_process: bool,
+}
+
+impl MimeHeader {
+    fn new(name: &[u8]) -> Self {
+        MimeHeader {
+            name: name.to_vec(),
+            to_process: mime_smtp_header_name_to_process(name),
+            ..Default::default()
+        }
+    }
 }
 
 #[repr(u8)]
@@ -75,7 +91,23 @@ impl Default for MimeSmtpContentType {
 pub struct MimeStateSMTP<'a> {
     pub(crate) state_flag: MimeSmtpParserState,
     pub(crate) headers: Vec<MimeHeader>,
+    // the current header line is past the cap: it is not stored but still
+    // processed, once complete, with its folded lines
+    dropped_header: Option<MimeHeader>,
+    // MIME_ANOM_MAX_HEADERS was already raised for this message
+    max_headers_raised: bool,
+    // the current header was not processed yet, its value may be folded
+    header_pending: bool,
+    // the retained header names (lowercase) stored in this section
+    retained_stored: HashSet<Vec<u8>>,
+    // a processed Content-Type of the section is an encapsulated message
+    encap: bool,
     pub(crate) main_headers_nb: usize,
+    // set once the max-urls event has been raised for this message
+    max_urls_raised: bool,
+    // set once the boundary or attachment bound was reached
+    max_boundaries_raised: bool,
+    max_attachments_raised: bool,
     filename: Vec<u8>,
     pub(crate) attachments: Vec<Vec<u8>>,
     pub(crate) urls: Vec<Vec<u8>>,
@@ -95,10 +127,43 @@ pub struct MimeStateSMTP<'a> {
     pub(crate) md5_result: GenericArray<u8, U16>,
 }
 
+// Keep a boundary for a section, up to the bound; the event is raised once
+// per message, like the header and URL caps.
+fn mime_smtp_add_boundary(
+    boundaries: &mut Vec<Vec<u8>>, raised: &mut bool, boundary: Vec<u8>, warnings: &mut u32,
+) {
+    if boundaries.len() >= MAX_MIME_BOUNDARIES {
+        if !*raised {
+            *warnings |= MIME_ANOM_MAX_BOUNDARIES;
+            *raised = true;
+        }
+        return;
+    }
+    boundaries.push(boundary);
+}
+
+// Keep an attachment name for the log, up to the bound.
+fn mime_smtp_add_attachment(
+    attachments: &mut Vec<Vec<u8>>, raised: &mut bool, name: Vec<u8>, warnings: &mut u32,
+) {
+    if attachments.len() >= MAX_MIME_ATTACHMENTS {
+        if !*raised {
+            *warnings |= MIME_ANOM_MAX_ATTACHMENTS;
+            *raised = true;
+        }
+        return;
+    }
+    attachments.push(name);
+}
+
 impl MimeStateSMTP<'_> {
     fn restart(&mut self) {
         self.state_flag = MimeSmtpParserState::MimeSmtpStart;
         self.headers.truncate(self.main_headers_nb);
+        self.dropped_header = None;
+        self.header_pending = false;
+        self.retained_stored.clear();
+        self.encap = false;
         self.encoding = MimeSmtpEncoding::Plain;
         self.decoder = None;
         self.filename.clear();
@@ -115,6 +180,14 @@ pub fn mime_smtp_state_init(
         state_flag: MimeSmtpParserState::MimeSmtpStart,
         headers: Vec::new(),
         main_headers_nb: 0,
+        dropped_header: None,
+        max_headers_raised: false,
+        header_pending: false,
+        retained_stored: HashSet::new(),
+        encap: false,
+        max_urls_raised: false,
+        max_boundaries_raised: false,
+        max_attachments_raised: false,
         filename: Vec::new(),
         attachments: Vec::new(),
         urls: Vec::new(),
@@ -184,75 +257,117 @@ pub const MIME_ANOM_LONG_HEADER_VALUE: u32 = 0x20;
 //unused pub const MIME_ANOM_MALFORMED_MSG: u32 = 0x40;
 pub const MIME_ANOM_LONG_BOUNDARY: u32 = 0x80;
 pub const MIME_ANOM_LONG_FILENAME: u32 = 0x100;
+pub const MIME_ANOM_MAX_HEADERS: u32 = 0x200;
+pub const MIME_ANOM_MAX_URLS: u32 = 0x400;
+pub const MIME_ANOM_MAX_BOUNDARIES: u32 = 0x800;
+pub const MIME_ANOM_MAX_ATTACHMENTS: u32 = 0x1000;
+pub const MIME_ANOM_TRUNCATED_HEADER_VALUE: u32 = 0x2000;
 
-fn mime_smtp_process_headers(ctx: &mut MimeStateSMTP) -> (u32, bool) {
+// Process the current header, once it is complete: the next header line
+// or the end of the headers ends it, as folded lines extend it until then.
+fn mime_smtp_process_last_header(ctx: &mut MimeStateSMTP) -> u32 {
+    if !ctx.header_pending {
+        return 0;
+    }
+    ctx.header_pending = false;
+    if let Some(h) = ctx.dropped_header.take() {
+        return mime_smtp_process_header(ctx, &h);
+    }
+    // the stored header is taken out to be read while ctx is updated
+    let Some(mut h) = ctx.headers.pop() else {
+        return 0;
+    };
+    let warnings = mime_smtp_process_header(ctx, &h);
+    // the stored value is cut at the limit once it was read
+    if h.value.len() > unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize } {
+        h.value
+            .truncate(unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize });
+        h.value.shrink_to_fit();
+    }
+    ctx.headers.push(h);
+    return warnings;
+}
+
+fn mime_smtp_process_header(ctx: &mut MimeStateSMTP, h: &MimeHeader) -> u32 {
     let mut warnings = 0;
-    let mut encap = false;
-    for h in &ctx.headers[ctx.main_headers_nb..] {
-        if mime::slice_equals_lowercase(&h.name, b"content-disposition") {
-            if ctx.filename.is_empty() {
-                if let Some(mut value) = mime::mime_find_header_token(&h.value, b"filename") {
-                    if value.len() > mime::RS_MIME_MAX_TOKEN_LEN {
-                        warnings |= MIME_ANOM_LONG_FILENAME;
-                        value.truncate(mime::RS_MIME_MAX_TOKEN_LEN);
-                        value.shrink_to_fit();
-                    }
-                    ctx.filename.extend_from_slice(&value);
-                    ctx.attachments.push(value);
+    if mime::slice_equals_lowercase(&h.name, b"content-disposition") {
+        if ctx.filename.is_empty() {
+            if let Some(mut value) = mime::mime_find_header_token(&h.value, b"filename") {
+                if value.len() > mime::RS_MIME_MAX_TOKEN_LEN {
+                    warnings |= MIME_ANOM_LONG_FILENAME;
+                    value.truncate(mime::RS_MIME_MAX_TOKEN_LEN);
+                    value.shrink_to_fit();
                 }
+                ctx.filename.extend_from_slice(&value);
+                mime_smtp_add_attachment(
+                    &mut ctx.attachments,
+                    &mut ctx.max_attachments_raised,
+                    value,
+                    &mut warnings,
+                );
             }
-        } else if mime::slice_equals_lowercase(&h.name, b"content-transfer-encoding") {
-            if mime::slice_equals_lowercase(&h.value, b"base64") {
-                ctx.encoding = MimeSmtpEncoding::Base64;
-                ctx.decoder = Some(base64::Decoder::new());
-            } else if mime::slice_equals_lowercase(&h.value, b"quoted-printable") {
-                ctx.encoding = MimeSmtpEncoding::QuotedPrintable;
+        }
+    } else if mime::slice_equals_lowercase(&h.name, b"content-transfer-encoding") {
+        if mime::slice_equals_lowercase(&h.value, b"base64") {
+            ctx.encoding = MimeSmtpEncoding::Base64;
+            ctx.decoder = Some(base64::Decoder::new());
+        } else if mime::slice_equals_lowercase(&h.value, b"quoted-printable") {
+            ctx.encoding = MimeSmtpEncoding::QuotedPrintable;
+        }
+    } else if mime::slice_equals_lowercase(&h.name, b"content-type") {
+        if ctx.filename.is_empty() {
+            if let Some(mut value) = mime::mime_find_header_token(&h.value, b"name") {
+                if value.len() > mime::RS_MIME_MAX_TOKEN_LEN {
+                    warnings |= MIME_ANOM_LONG_FILENAME;
+                    value.truncate(mime::RS_MIME_MAX_TOKEN_LEN);
+                    value.shrink_to_fit();
+                }
+                ctx.filename.extend_from_slice(&value);
+                mime_smtp_add_attachment(
+                    &mut ctx.attachments,
+                    &mut ctx.max_attachments_raised,
+                    value,
+                    &mut warnings,
+                );
             }
-        } else if mime::slice_equals_lowercase(&h.name, b"content-type") {
-            if ctx.filename.is_empty() {
-                if let Some(mut value) = mime::mime_find_header_token(&h.value, b"name") {
-                    if value.len() > mime::RS_MIME_MAX_TOKEN_LEN {
-                        warnings |= MIME_ANOM_LONG_FILENAME;
-                        value.truncate(mime::RS_MIME_MAX_TOKEN_LEN);
-                        value.shrink_to_fit();
-                    }
-                    ctx.filename.extend_from_slice(&value);
-                    ctx.attachments.push(value);
-                }
+        }
+        if let Some(value) = mime::mime_find_header_token(&h.value, b"boundary") {
+            // start wih 2 additional hyphens
+            let mut boundary = Vec::new();
+            boundary.push(b'-');
+            boundary.push(b'-');
+            boundary.extend_from_slice(&value);
+            mime_smtp_add_boundary(
+                &mut ctx.boundaries,
+                &mut ctx.max_boundaries_raised,
+                boundary,
+                &mut warnings,
+            );
+            if value.len() > MAX_BOUNDARY_LEN {
+                warnings |= MIME_ANOM_LONG_BOUNDARY;
             }
-            if let Some(value) = mime::mime_find_header_token(&h.value, b"boundary") {
-                // start wih 2 additional hyphens
-                let mut boundary = Vec::new();
-                boundary.push(b'-');
-                boundary.push(b'-');
-                boundary.extend_from_slice(&value);
-                ctx.boundaries.push(boundary);
-                if value.len() > MAX_BOUNDARY_LEN {
-                    warnings |= MIME_ANOM_LONG_BOUNDARY;
-                }
+        }
+        let ct = if let Some(x) = h.value.iter().position(|&x| x == b';') {
+            &h.value[..x]
+        } else {
+            &h.value
+        };
+        match ct {
+            b"text/plain" => {
+                ctx.content_type = MimeSmtpContentType::PlainText;
             }
-            let ct = if let Some(x) = h.value.iter().position(|&x| x == b';') {
-                &h.value[..x]
-            } else {
-                &h.value
-            };
-            match ct {
-                b"text/plain" => {
-                    ctx.content_type = MimeSmtpContentType::PlainText;
+            b"text/html" => {
+                ctx.content_type = MimeSmtpContentType::Html;
+            }
+            _ => {
+                if ct.starts_with(b"message/") {
+                    ctx.encap = true;
                 }
-                b"text/html" => {
-                    ctx.content_type = MimeSmtpContentType::Html;
-                }
-                _ => {
-                    if ct.starts_with(b"message/") {
-                        encap = true;
-                    }
-                    ctx.content_type = MimeSmtpContentType::Unknown;
-                }
+                ctx.content_type = MimeSmtpContentType::Unknown;
             }
         }
     }
-    return (warnings, encap);
+    return warnings;
 }
 
 extern "C" {
@@ -289,7 +404,7 @@ fn mime_smtp_finish_url(input: &[u8]) -> &[u8] {
 }
 
 #[allow(static_mut_refs)]
-fn mime_smtp_extract_urls(urls: &mut Vec<Vec<u8>>, input_start: &[u8]) {
+fn mime_smtp_extract_urls(urls: &mut Vec<Vec<u8>>, input_start: &[u8]) -> u32 {
     //TODO optimize later : use mpm
     for s in unsafe { MIME_SMTP_CONFIG_EXTRACT_URL_SCHEMES.iter() } {
         let mut input = input_start;
@@ -302,6 +417,10 @@ fn mime_smtp_extract_urls(urls: &mut Vec<Vec<u8>>, input_start: &[u8]) {
             )
         };
         while (start as usize) < input.len() {
+            // a URL was found but the limit leaves no room to store it
+            if urls.len() >= MAX_MIME_URLS {
+                return MIME_ANOM_MAX_URLS;
+            }
             let url = mime_smtp_finish_url(&input[start as usize..]);
             let mut urlv = Vec::with_capacity(url.len());
             if unsafe { !MIME_SMTP_CONFIG_LOG_URL_SCHEME } {
@@ -321,11 +440,13 @@ fn mime_smtp_extract_urls(urls: &mut Vec<Vec<u8>>, input_start: &[u8]) {
             };
         }
     }
+    return 0;
 }
 
-fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) {
+fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) -> u32 {
+    let mut warnings = 0;
     if unsafe { !MIME_SMTP_CONFIG_EXTRACT_URLS } {
-        return;
+        return warnings;
     }
 
     let mut input = input_new;
@@ -337,12 +458,16 @@ fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) {
     }
     // no input, no url
     if input.is_empty() {
-        return;
+        return warnings;
     }
 
     if input[input.len() - 1] == b'\n' || input.len() > SMTP_MIME_MAX_DECODED_LINE_LENGTH {
         // easy case, no buffering to do
-        mime_smtp_extract_urls(&mut ctx.urls, input);
+        let w = mime_smtp_extract_urls(&mut ctx.urls, input);
+        if w != 0 && !ctx.max_urls_raised {
+            ctx.max_urls_raised = true;
+            warnings |= w;
+        }
         if !ctx.decoded_line.is_empty() {
             ctx.decoded_line.clear()
         }
@@ -350,7 +475,11 @@ fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) {
         // take the position in the not-reversed list
         let x = input.len() - 1 - x;
         input = &input[..x];
-        mime_smtp_extract_urls(&mut ctx.urls, input);
+        let w = mime_smtp_extract_urls(&mut ctx.urls, input);
+        if w != 0 && !ctx.max_urls_raised {
+            ctx.max_urls_raised = true;
+            warnings |= w;
+        }
         if !ctx.decoded_line.is_empty() {
             ctx.decoded_line.drain(0..x);
         } else {
@@ -359,6 +488,7 @@ fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) {
     } else if ctx.decoded_line.is_empty() {
         ctx.decoded_line.extend_from_slice(input_new);
     }
+    return warnings;
 }
 
 const MAX_LINE_LEN: u32 = 998; // Def in RFC 2045, excluding CRLF sequence
@@ -366,6 +496,105 @@ const MAX_ENC_LINE_LEN: usize = 76; /* Def in RFC 2045, excluding CRLF sequence 
 const MAX_HEADER_NAME: usize = 75; /* 75 + ":" = 76 */
 const MAX_HEADER_VALUE: usize = 2000; /* Default - arbitrary limit */
 const MAX_BOUNDARY_LEN: usize = 254;
+// Maximum number of headers stored per message section, besides the first
+// of each header name the decoder reads, or the EVE email log reads
+const MAX_MIME_HEADERS: usize = 100;
+/* Maximum number of URLs stored per message. Further URLs are dropped;
+ * the max-urls event is raised once per message. */
+const MAX_MIME_URLS: usize = 1000;
+/* Maximum number of open MIME boundaries and of attachment names kept per
+ * message: a nested body pushes one boundary per Content-Type that only a
+ * closing delimiter pops, and every named part adds one. */
+const MAX_MIME_BOUNDARIES: usize = 100;
+const MAX_MIME_ATTACHMENTS: usize = 100;
+
+// The headers the decoder reads: their value is read in full up to
+// MIME_PROCESSED_HEADER_VALUE_MIN, so that a boundary or a filename past the
+// stored limit is still seen.
+const MIME_TO_PROCESS_NAMES: [&[u8]; 3] = [
+    b"content-type",
+    b"content-transfer-encoding",
+    b"content-disposition",
+];
+
+fn mime_smtp_header_name_to_process(name: &[u8]) -> bool {
+    MIME_TO_PROCESS_NAMES
+        .iter()
+        .any(|n| mime::slice_equals_lowercase(name, n))
+}
+
+// The names the EVE email log reads, from email_fields[] in
+// src/output-json-email-common.c plus the from/to/cc it opens with.
+const MIME_EMAIL_NAMES: [&[u8]; 19] = [
+    b"from",
+    b"to",
+    b"cc",
+    b"reply-to",
+    b"bcc",
+    b"message-id",
+    b"subject",
+    b"x-mailer",
+    b"user-agent",
+    b"received",
+    b"x-originating-ip",
+    b"in-reply-to",
+    b"references",
+    b"importance",
+    b"priority",
+    b"sensitivity",
+    b"organization",
+    b"content-md5",
+    b"date",
+];
+
+// The names kept past the per-section cap: the ones the decoder reads and the
+// ones the email keywords and log fields read.
+fn mime_smtp_retained_header_name(name: &[u8]) -> bool {
+    mime_smtp_header_name_to_process(name)
+        || MIME_EMAIL_NAMES
+            .iter()
+            .any(|n| mime::slice_equals_lowercase(name, n))
+}
+
+const MIME_PROCESSED_HEADER_VALUE_MIN: usize = 64 * 1024;
+
+// Append to a header value, keeping at most the processing limit for the
+// headers the decoder reads, and the stored value limit for the others.
+// Returns true only when this call is the first to take the value past the
+// stored limit, so the long value event is raised once per header.
+fn mime_smtp_append_header_value(h: &mut MimeHeader, add: &[u8]) -> u32 {
+    let depth = unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize };
+    let limit = if h.to_process {
+        depth.max(MIME_PROCESSED_HEADER_VALUE_MIN)
+    } else {
+        depth
+    };
+    let room = limit.saturating_sub(h.value.len());
+    let past_limit = add.len() > room;
+    h.value.extend_from_slice(&add[..add.len().min(room)]);
+    if (past_limit || h.value.len() > depth) && !h.truncated {
+        h.truncated = true;
+        if h.to_process {
+            return MIME_ANOM_LONG_HEADER_VALUE | MIME_ANOM_TRUNCATED_HEADER_VALUE;
+        }
+        return MIME_ANOM_LONG_HEADER_VALUE;
+    }
+    0
+}
+
+// Past the per-section cap, the first header of each retained name is still
+// stored, so the stored set stays bounded.
+fn mime_smtp_cap_keeps(ctx: &MimeStateSMTP, h: &MimeHeader) -> bool {
+    mime_smtp_retained_header_name(&h.name)
+        && !ctx.retained_stored.contains(&h.name.to_ascii_lowercase())
+}
+
+fn mime_smtp_store_header(ctx: &mut MimeStateSMTP, h: MimeHeader) {
+    if mime_smtp_retained_header_name(&h.name) {
+        ctx.retained_stored.insert(h.name.to_ascii_lowercase());
+    }
+    ctx.headers.push(h);
+}
 
 fn mime_smtp_parse_line(
     ctx: &mut MimeStateSMTP, i: &[u8], full: &[u8],
@@ -383,59 +612,62 @@ fn mime_smtp_parse_line(
                 ctx.md5_state = MimeSmtpMd5State::MimeSmtpMd5Inited;
             }
             if i.is_empty() {
-                let (w, encap_msg) = mime_smtp_process_headers(ctx);
-                warnings |= w;
-                if ctx.main_headers_nb == 0 {
-                    ctx.main_headers_nb = ctx.headers.len();
-                }
-                if encap_msg {
-                    // looks like we have 0 headers...
-                    ctx.restart();
-                    return (MimeSmtpParserResult::MimeSmtpNeedsMore, warnings);
-                }
+                // no header line was seen: there is nothing to process
                 ctx.state_flag = MimeSmtpParserState::MimeSmtpBody;
                 return (MimeSmtpParserResult::MimeSmtpFileOpen, warnings);
             } else if let Ok((value, name)) = mime::mime_parse_header_line(i) {
                 ctx.state_flag = MimeSmtpParserState::MimeSmtpHeader;
-                let mut h = MimeHeader::default();
-                h.name.extend_from_slice(name);
-                h.value.extend_from_slice(value);
+                let mut h = MimeHeader::new(name);
                 if h.name.len() > MAX_HEADER_NAME {
                     warnings |= MIME_ANOM_LONG_HEADER_NAME;
                 }
-                if h.value.len() > MAX_HEADER_VALUE {
-                    warnings |= MIME_ANOM_LONG_HEADER_VALUE;
-                }
-                ctx.headers.push(h);
+                warnings |= mime_smtp_append_header_value(&mut h, value);
+                mime_smtp_store_header(ctx, h);
+                ctx.header_pending = true;
             } // else event ?
         }
         MimeSmtpParserState::MimeSmtpHeader => {
             if i.is_empty() {
-                let (w, encap_msg) = mime_smtp_process_headers(ctx);
-                warnings |= w;
+                warnings |= mime_smtp_process_last_header(ctx);
                 if ctx.main_headers_nb == 0 {
                     ctx.main_headers_nb = ctx.headers.len();
                 }
-                if encap_msg {
+                if ctx.encap {
                     ctx.restart();
                     return (MimeSmtpParserResult::MimeSmtpNeedsMore, warnings);
                 }
                 ctx.state_flag = MimeSmtpParserState::MimeSmtpBody;
                 return (MimeSmtpParserResult::MimeSmtpFileOpen, warnings);
             } else if i[0] == b' ' || i[0] == b'\t' {
-                let last = ctx.headers.len() - 1;
-                ctx.headers[last].value.extend_from_slice(&i[1..]);
+                let h = match ctx.dropped_header.as_mut() {
+                    Some(h) => h,
+                    None => {
+                        let last = ctx.headers.len() - 1;
+                        &mut ctx.headers[last]
+                    }
+                };
+                warnings |= mime_smtp_append_header_value(h, &i[1..]);
             } else if let Ok((value, name)) = mime::mime_parse_header_line(i) {
-                let mut h = MimeHeader::default();
-                h.name.extend_from_slice(name);
-                h.value.extend_from_slice(value);
+                warnings |= mime_smtp_process_last_header(ctx);
+                let mut h = MimeHeader::new(name);
                 if h.name.len() > MAX_HEADER_NAME {
                     warnings |= MIME_ANOM_LONG_HEADER_NAME;
                 }
-                if h.value.len() > MAX_HEADER_VALUE {
-                    warnings |= MIME_ANOM_LONG_HEADER_VALUE;
+                warnings |= mime_smtp_append_header_value(&mut h, value);
+                if ctx.headers.len() >= ctx.main_headers_nb + MAX_MIME_HEADERS {
+                    if !ctx.max_headers_raised {
+                        ctx.max_headers_raised = true;
+                        warnings |= MIME_ANOM_MAX_HEADERS;
+                    }
+                    if mime_smtp_cap_keeps(ctx, &h) {
+                        mime_smtp_store_header(ctx, h);
+                    } else {
+                        ctx.dropped_header = Some(h);
+                    }
+                } else {
+                    mime_smtp_store_header(ctx, h);
                 }
-                ctx.headers.push(h);
+                ctx.header_pending = true;
             }
         }
         MimeSmtpParserState::MimeSmtpBody => {
@@ -489,10 +721,10 @@ fn mime_smtp_parse_line(
                 {
                     match ctx.encoding {
                         MimeSmtpEncoding::Plain => {
-                            mime_smtp_find_url_strings(ctx, full);
+                            warnings |= mime_smtp_find_url_strings(ctx, full);
                         }
                         MimeSmtpEncoding::QuotedPrintable => {
-                            mime_smtp_find_url_strings(ctx, full);
+                            warnings |= mime_smtp_find_url_strings(ctx, full);
                         }
                         MimeSmtpEncoding::Base64 => {
                             if unsafe { MIME_SMTP_CONFIG_DECODE_BASE64 } {
@@ -508,7 +740,10 @@ fn mime_smtp_parse_line(
                                     if base64::decode_rfc2045(decoder, i, &mut dec, &mut dec_len)
                                         .is_ok()
                                     {
-                                        mime_smtp_find_url_strings(ctx, &dec);
+                                        warnings |= mime_smtp_find_url_strings(
+                                            ctx,
+                                            &dec[..dec_len as usize],
+                                        );
                                     } else {
                                         warnings |= MIME_ANOM_INVALID_BASE64;
                                     }
@@ -521,7 +756,7 @@ fn mime_smtp_parse_line(
             }
             match ctx.encoding {
                 MimeSmtpEncoding::Plain => {
-                    mime_smtp_find_url_strings(ctx, full);
+                    warnings |= mime_smtp_find_url_strings(ctx, full);
                     if ctx.bufeolen > 0 {
                         unsafe {
                             FileAppendData(
@@ -552,7 +787,8 @@ fn mime_smtp_parse_line(
                             let mut dec = vec![0; dec_size as usize];
                             let mut dec_len = 0;
                             if base64::decode_rfc2045(decoder, i, &mut dec, &mut dec_len).is_ok() {
-                                mime_smtp_find_url_strings(ctx, &dec);
+                                warnings |=
+                                    mime_smtp_find_url_strings(ctx, &dec[..dec_len as usize]);
                                 unsafe {
                                     FileAppendData(ctx.files, ctx.sbcfg, dec.as_ptr(), dec_len);
                                 }
@@ -636,7 +872,7 @@ fn mime_smtp_parse_line(
                         } else if !eol_equal {
                             quoted_buffer.extend_from_slice(&full[i.len()..]);
                         }
-                        mime_smtp_find_url_strings(ctx, &quoted_buffer);
+                        warnings |= mime_smtp_find_url_strings(ctx, &quoted_buffer);
                         unsafe {
                             FileAppendData(
                                 ctx.files,
@@ -669,18 +905,38 @@ pub unsafe extern "C" fn SCSmtpMimeParseLine(
     return r;
 }
 
-fn mime_smtp_complete(ctx: &mut MimeStateSMTP) {
+// End of the message: the last line the decoder produced need not carry a
+// newline, so it is read here. The warnings of that read go back to the
+// caller, which raises them like the ones a line reports.
+fn mime_smtp_complete(ctx: &mut MimeStateSMTP) -> u32 {
     if ctx.md5_state == MimeSmtpMd5State::MimeSmtpMd5Started {
         ctx.md5_state = MimeSmtpMd5State::MimeSmtpMd5Completed;
         ctx.md5_result = ctx.md5.finalize_reset();
     }
+    let mut r = 0;
+    // the last header was not processed, it is stored cut at the limit
+    if ctx.header_pending && ctx.dropped_header.is_none() {
+        if let Some(h) = ctx.headers.last_mut() {
+            if h.value.len() > unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize } {
+                h.value
+                    .truncate(unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize });
+                h.value.shrink_to_fit();
+            }
+        }
+    }
     // look for url in the last unfinished line
-    mime_smtp_find_url_strings(ctx, b"\n");
+    r |= mime_smtp_find_url_strings(ctx, b"\n");
+    return r;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn SCSmtpMimeComplete(ctx: &mut MimeStateSMTP) {
     mime_smtp_complete(ctx);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SCSmtpMimeCompleteWithEvents(ctx: &mut MimeStateSMTP, events: &mut u32) {
+    *events = mime_smtp_complete(ctx);
 }
 
 #[no_mangle]
@@ -749,7 +1005,7 @@ pub unsafe extern "C" fn SCMimeSmtpGetHeaderName(
 static mut MIME_SMTP_CONFIG_DECODE_BASE64: bool = true;
 static mut MIME_SMTP_CONFIG_DECODE_QUOTED: bool = true;
 static mut MIME_SMTP_CONFIG_BODY_MD5: bool = false;
-static mut MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH: u32 = 0;
+static mut MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH: u32 = MAX_HEADER_VALUE as u32;
 static mut MIME_SMTP_CONFIG_EXTRACT_URLS: bool = true;
 static mut MIME_SMTP_CONFIG_LOG_URL_SCHEME: bool = false;
 static mut MIME_SMTP_CONFIG_EXTRACT_URL_SCHEMES: Vec<&str> = Vec::new();

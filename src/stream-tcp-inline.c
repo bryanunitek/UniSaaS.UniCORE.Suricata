@@ -46,16 +46,14 @@
  *  \retval 0 shared data is the same (or no data is shared)
  *  \retval 1 shared data is different
  */
-int StreamTcpInlineSegmentCompare(const TcpStream *stream,
-        const Packet *p, const TcpSegment *seg)
+int StreamTcpInlineSegmentCompare(
+        const TcpStream *stream, const TcpSegment *seg, const PktStreamMap *map)
 {
     SCEnter();
 
-    if (p == NULL || seg == NULL) {
+    if (seg == NULL) {
         SCReturnInt(0);
     }
-
-    DEBUG_VALIDATE_BUG_ON(SEQ_LEQ(seg->seq + TCP_SEG_LEN(seg), stream->base_seq));
 
     const uint8_t *seg_data;
     uint32_t seg_datalen;
@@ -63,34 +61,37 @@ int StreamTcpInlineSegmentCompare(const TcpStream *stream,
     if (seg_data == NULL || seg_datalen == 0)
         SCReturnInt(0);
 
-    const TCPHdr *tcph = PacketGetTCP(p);
-    const uint32_t pkt_seq = TCP_GET_RAW_SEQ(tcph);
+    /* both sides in stream sequence space: the octets the packet contributes
+     * to the stream start at map->seq, the accepted segment at seg->seq. */
+    const uint32_t pkt_seq = map->seq;
+    const uint16_t pkt_len = map->len;
 
-    if (SEQ_EQ(pkt_seq, seg->seq) && p->payload_len == seg_datalen) {
-        int r = SCMemcmp(p->payload, seg_data, seg_datalen);
+    /* segment head may be pruned: stored data then starts at base_seq,
+     * not seg->seq */
+    uint32_t seg_seq = seg->seq;
+    if (SEQ_LT(seg_seq, stream->base_seq)) {
+        seg_seq = stream->base_seq;
+    }
+
+    const uint32_t pkt_end = pkt_seq + pkt_len;
+    const uint32_t seg_end = seg_seq + seg_datalen;
+
+    if (SEQ_GEQ(seg->seq, stream->base_seq) && SEQ_EQ(pkt_seq, seg->seq) &&
+            pkt_len == seg_datalen) {
+        int r = SCMemcmp(map->data, seg_data, seg_datalen);
         SCReturnInt(r);
-    } else if (SEQ_GT(pkt_seq, (seg->seq + seg_datalen))) {
+    } else if (SEQ_GT(pkt_seq, seg_end)) {
         SCReturnInt(0);
-    } else if (SEQ_GT(seg->seq, (pkt_seq + p->payload_len))) {
+    } else if (SEQ_GT(seg_seq, pkt_end)) {
         SCReturnInt(0);
     } else {
-        SCLogDebug("p %u (%u), seg2 %u (%u)", pkt_seq,
-                p->payload_len, seg->seq, seg_datalen);
-
-        uint32_t seg_seq = seg->seq;
-        if (SEQ_LT(seg_seq, stream->base_seq)) {
-            seg_seq = stream->base_seq;
-        }
-        uint32_t pkt_end = pkt_seq + p->payload_len;
-        uint32_t seg_end = seg_seq + seg_datalen;
-        SCLogDebug("pkt_end %u, seg_end %u", pkt_end, seg_end);
+        SCLogDebug("p %u (%u), seg2 %u (%u)", pkt_seq, pkt_len, seg->seq, seg_datalen);
 
         /* get the minimal seg*_end */
         uint32_t end = SEQ_MIN(seg_end, pkt_end);
-        /* and the max seq */
+        /* and the max seq (seg_seq already >= base_seq) */
         uint32_t seq = SEQ_MAX(pkt_seq, seg_seq);
-        seq = SEQ_MAX(seq, stream->base_seq);
-        SCLogDebug("seq %u, end %u", seq, end);
+        SCLogDebug("pkt_end %u, seg_end %u, seq %u, end %u", pkt_end, seg_end, seq, end);
 
         uint32_t pkt_off = seq - pkt_seq;
         uint32_t seg_off = seq - seg_seq;
@@ -101,10 +102,42 @@ int StreamTcpInlineSegmentCompare(const TcpStream *stream,
         DEBUG_VALIDATE_BUG_ON(range > 65536);
 
         if (range) {
-            int r = SCMemcmp(p->payload + pkt_off, seg_data + seg_off, range);
+            int r = SCMemcmp(map->data + pkt_off, seg_data + seg_off, range);
             SCReturnInt(r);
         }
         SCReturnInt(0);
+    }
+}
+
+/** \internal
+ *  \brief copy stream data into a packet payload, skipping out of band octets
+ *
+ *  \param off in band offset of the first octet to write, that is an offset in
+ *             the data the packet contributes to the stream
+ *  \param map the packet's holes: payload indexes that have no stream position,
+ *             ascending; the octets at them stay as they came in
+ */
+static void CopyToPayload(
+        Packet *p, const uint8_t *src, uint32_t off, uint32_t len, const PktStreamMap *map)
+{
+    if (map->holes == NULL || map->nhole == 0) {
+        memcpy(p->payload + off, src, len);
+        return;
+    }
+    /* src is in band data and the payload holds the holes, so walk both and let a
+     * hole take a wire position without taking an octet of stream data */
+    uint32_t wire = 0, inband = 0;
+    uint16_t h = 0;
+    while (inband < off + len) {
+        if (h < map->nhole && wire == (uint32_t)(map->holes[h] - map->hole_base)) {
+            wire++;
+            h++;
+            continue;
+        }
+        if (inband >= off)
+            p->payload[wire] = src[inband - off];
+        wire++;
+        inband++;
     }
 }
 
@@ -118,29 +151,38 @@ int StreamTcpInlineSegmentCompare(const TcpStream *stream,
  *  \todo What about reassembled fragments?
  *  \todo What about unwrapped tunnel packets?
  */
-void StreamTcpInlineSegmentReplacePacket(const TcpStream *stream,
-        Packet *p, const TcpSegment *seg)
+void StreamTcpInlineSegmentReplacePacket(
+        const TcpStream *stream, Packet *p, const TcpSegment *seg, const PktStreamMap *map)
 {
     SCEnter();
-
-    const TCPHdr *tcph = PacketGetTCP(p);
-    const uint32_t pseq = TCP_GET_RAW_SEQ(tcph);
-    uint32_t tseq = seg->seq;
-
-    /* check if segment is within the packet */
-    if (tseq + TCP_SEG_LEN(seg) < pseq) {
-        SCReturn;
-    } else if (pseq + p->payload_len < tseq) {
-        SCReturn;
-    }
 
     const uint8_t *seg_data;
     uint32_t seg_datalen;
     StreamingBufferSegmentGetData(&stream->sb, &seg->sbseg, &seg_data, &seg_datalen);
+    if (seg_data == NULL || seg_datalen == 0) {
+        SCReturn;
+    }
 
-    uint32_t pend = pseq + p->payload_len;
+    /* stream sequence of the first octet this packet adds to the stream, and
+     * the stream end of its data: an out of band octet is on the wire, but has
+     * no place in the stream, so it is not part of either. */
+    const uint32_t pseq = map->seq;
+    const uint32_t pend = pseq + map->len;
+
+    /* segment head may be pruned: stored data then starts at base_seq,
+     * not seg->seq */
+    uint32_t tseq = seg->seq;
+    if (SEQ_LT(tseq, stream->base_seq)) {
+        tseq = stream->base_seq;
+    }
+
     uint32_t tend = tseq + seg_datalen;
     SCLogDebug("pend %u, tend %u", pend, tend);
+
+    /* no overlap with the stored data */
+    if (SEQ_GT(pseq, tend) || SEQ_GT(tseq, pend)) {
+        SCReturn;
+    }
 
     /* get the minimal seg*_end */
     uint32_t end = (SEQ_GT(pend, tend)) ? tend : pend;
@@ -148,8 +190,9 @@ void StreamTcpInlineSegmentReplacePacket(const TcpStream *stream,
     uint32_t seq = (SEQ_LT(pseq, tseq)) ? tseq : pseq;
     SCLogDebug("seq %u, end %u", seq, end);
 
-    uint32_t poff = seq - pseq;
     uint32_t toff = seq - tseq;
+    /* in band offset in the packet, not an offset in its payload */
+    uint32_t poff = seq - pseq;
     SCLogDebug("poff %u, toff %u", poff, toff);
 
     uint32_t range = end - seq;
@@ -159,7 +202,7 @@ void StreamTcpInlineSegmentReplacePacket(const TcpStream *stream,
     if (range) {
         /* update the packets payload. As payload is a ptr to either
          * p->pkt or p->ext_pkt that is updated as well */
-        memcpy(p->payload+poff, seg_data+toff, range);
+        CopyToPayload(p, seg_data + toff, poff, range, map);
 
         /* flag as modified so we can reinject / replace after
          * recalculating the checksum */

@@ -33,54 +33,54 @@ enum HeaderName {
 
 fn log_http2_headers<'a>(
     blocks: &'a [parser::HTTP2FrameHeaderBlock], js: &mut JsonBuilder,
-    common: &mut HashMap<HeaderName, &'a Vec<u8>>, repeated: &mut HTTP2RepeatedHeaders,
+    common: &mut HashMap<HeaderName, &'a [u8]>, repeated: &mut HTTP2RepeatedHeaders,
 ) -> Result<(), JsonError> {
     let mut has_auth = false;
     for block in blocks {
         // delay js.start_object() because we skip suplicate headers
-        match block.error {
-            parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess => {
+        match block {
+            parser::HTTP2FrameHeaderBlock::Value(_) => {
                 if repeated.add(block) {
                     continue;
                 }
                 js.start_object()?;
-                js.set_string_from_bytes("name", &block.name)?;
-                js.set_string_from_bytes("value", &block.value)?;
-                if let Ok(name) = std::str::from_utf8(&block.name) {
+                js.set_string_from_bytes("name", block.name())?;
+                js.set_string_from_bytes("value", block.value())?;
+                if let Ok(name) = std::str::from_utf8(block.name()) {
                     match name.to_lowercase().as_ref() {
                         ":method" => {
-                            common.insert(HeaderName::Method, &block.value);
+                            common.insert(HeaderName::Method, block.value());
                         }
                         ":path" => {
-                            common.insert(HeaderName::Path, &block.value);
+                            common.insert(HeaderName::Path, block.value());
                         }
                         ":status" => {
-                            common.insert(HeaderName::Status, &block.value);
+                            common.insert(HeaderName::Status, block.value());
                         }
                         "user-agent" => {
-                            common.insert(HeaderName::UserAgent, &block.value);
+                            common.insert(HeaderName::UserAgent, block.value());
                         }
                         ":authority" => {
                             has_auth = true;
-                            common.insert(HeaderName::Host, &block.value);
+                            common.insert(HeaderName::Host, block.value());
                         }
                         "host" if !has_auth => {
-                            common.insert(HeaderName::Host, &block.value);
+                            common.insert(HeaderName::Host, block.value());
                         }
                         "content-length" => {
-                            common.insert(HeaderName::ContentLength, &block.value);
+                            common.insert(HeaderName::ContentLength, block.value());
                         }
                         _ => {}
                     }
                 }
             }
-            parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSizeUpdate => {
+            parser::HTTP2FrameHeaderBlock::SizeUpdate(size) => {
                 js.start_object()?;
-                js.set_uint("table_size_update", block.sizeupdate)?;
+                js.set_uint("table_size_update", *size)?;
             }
-            _ => {
+            parser::HTTP2FrameHeaderBlock::Error(error) => {
                 js.start_object()?;
-                js.set_string("error", &block.error.to_string())?;
+                js.set_string("error", &error.to_string())?;
             }
         }
         js.close()?;
@@ -89,8 +89,7 @@ fn log_http2_headers<'a>(
 }
 
 fn log_headers<'a>(
-    frames: &'a Vec<HTTP2Frame>, js: &mut JsonBuilder,
-    common: &mut HashMap<HeaderName, &'a Vec<u8>>,
+    frames: &'a Vec<HTTP2Frame>, js: &mut JsonBuilder, common: &mut HashMap<HeaderName, &'a [u8]>,
 ) -> Result<bool, JsonError> {
     let mut has_headers = false;
     let mut repeated = HTTP2RepeatedHeaders::default();
@@ -145,7 +144,7 @@ fn log_http2_frames(frames: &[HTTP2Frame], js: &mut JsonBuilder) -> Result<bool,
             HTTP2FrameTypeData::GOAWAY(goaway) => {
                 if !has_error_code {
                     let errcode: Option<parser::HTTP2ErrorCode> =
-                        num::FromPrimitive::from_u32(goaway.errorcode);
+                        num_traits::FromPrimitive::from_u32(goaway.errorcode);
                     match errcode {
                         Some(errstr) => {
                             js.set_string("error_code", &errstr.to_string().to_uppercase())?;
@@ -164,7 +163,7 @@ fn log_http2_frames(frames: &[HTTP2Frame], js: &mut JsonBuilder) -> Result<bool,
             HTTP2FrameTypeData::RSTSTREAM(rst) => {
                 if !has_error_code {
                     let errcode: Option<parser::HTTP2ErrorCode> =
-                        num::FromPrimitive::from_u32(rst.errorcode);
+                        num_traits::FromPrimitive::from_u32(rst.errorcode);
                     match errcode {
                         Some(errstr) => {
                             js.set_string("error_code", &errstr.to_string())?;
@@ -210,7 +209,7 @@ fn log_http2(tx: &HTTP2Transaction, js: &mut JsonBuilder) -> Result<bool, JsonEr
     js.open_object("http")?;
     js.set_string("version", "2")?;
 
-    let mut common: HashMap<HeaderName, &Vec<u8>> = HashMap::new();
+    let mut common: HashMap<HeaderName, &[u8]> = HashMap::new();
 
     let mut has_headers = false;
 

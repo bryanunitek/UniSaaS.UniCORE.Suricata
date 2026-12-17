@@ -228,6 +228,8 @@ static inline void TcpStreamFlowSwap(Flow *f)
 {
     TcpSession *ssn = f->protoctx;
     SWAP_VARS(TcpStream, ssn->server, ssn->client);
+    SWAP_VARS(uint16_t, ssn->max_regions.server, ssn->max_regions.client);
+    StreamTcpUrgSessionSwapped(ssn);
     if (ssn->data_first_seen_dir & STREAM_TOSERVER) {
         ssn->data_first_seen_dir = STREAM_TOCLIENT;
     } else if (ssn->data_first_seen_dir & STREAM_TOCLIENT) {
@@ -1243,6 +1245,40 @@ uint16_t FlowGetSourcePort(Flow *flow)
     return flow->sp;
 }
 
+const uint8_t *SCFlowGetSourceAddressAsRawPtr(const Flow *flow)
+{
+    return flow->src.address.address_un_data8;
+}
+
+const uint8_t *SCFlowGetDestinationAddressAsRawPtr(const Flow *flow)
+{
+    return flow->dst.address.address_un_data8;
+}
+
+/**
+ * \brief Return true if the flow is IPv4.
+ */
+bool SCFlowIsIPv4(const Flow *flow)
+{
+    return FLOW_IS_IPV4(flow);
+}
+
+/**
+ * \brief Return true if the flow is IPv6.
+ */
+bool SCFlowIsIPv6(const Flow *flow)
+{
+    return FLOW_IS_IPV6(flow);
+}
+
+/**
+ * \brief Get flow IP protocol.
+ */
+uint8_t SCFlowGetIPProtocol(const Flow *flow)
+{
+    return flow->proto;
+}
+
 /**
  * \brief Get flow destination port.
  *
@@ -1254,6 +1290,23 @@ uint16_t FlowGetDestinationPort(Flow *flow)
 {
     return flow->dp;
 }
+
+/**
+ * \brief Get the number of packets seen toserver.
+ */
+uint32_t SCFlowGetToServerPacketCount(const Flow *flow)
+{
+    return flow->todstpktcnt;
+}
+
+/**
+ * \brief Get the number of packets seen toclient.
+ */
+uint32_t SCFlowGetToClientPacketCount(const Flow *flow)
+{
+    return flow->tosrcpktcnt;
+}
+
 /**
  * \brief Get flow flags.
  *

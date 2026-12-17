@@ -389,19 +389,13 @@ impl DCERPCState {
 
     pub fn free_tx(&mut self, tx_id: u64) {
         SCLogDebug!("Freeing TX with ID {} TX.ID {}", tx_id, tx_id+1);
-        let len = self.transactions.len();
-        let mut found = false;
-        let mut index = 0;
-        for i in 0..len {
-            let tx = &self.transactions[i];
-            if tx.id == tx_id { //+ 1 {
-                found = true;
-                index = i;
-                SCLogDebug!("tx {} progress {}/{}", tx.id, tx.req_done, tx.resp_done);
-                break;
-            }
-        }
-        if found {
+        if let Some(index) = self.transactions.iter().position(|tx| tx.id == tx_id) {
+            SCLogDebug!(
+                "tx {} progress {}/{}",
+                self.transactions[index].id,
+                self.transactions[index].req_done,
+                self.transactions[index].resp_done
+            );
             SCLogDebug!("freeing TX with ID {} TX.ID {} at index {} left: {} max id: {}",
                             tx_id, tx_id+1, index, self.transactions.len(), self.tx_id);
             self.tx_index_completed = 0;
@@ -750,8 +744,8 @@ impl DCERPCState {
                         &mut tx.stub_data_buffer_ts,
                         &mut tx.stub_data_buffer_reset_ts,
                     );
-                    tx.req_done = true;
-                    tx.frag_cnt_ts = 1;
+                    tx.req_done = tx.stub_data_buffer_reset_ts;
+                    tx.frag_cnt_ts = tx.frag_cnt_ts.saturating_add(1);
                     if let Some(flow) = self.flow {
                         sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToServer as i32);
                     }
@@ -765,8 +759,8 @@ impl DCERPCState {
                         &mut tx.stub_data_buffer_tc,
                         &mut tx.stub_data_buffer_reset_tc,
                     );
-                    tx.resp_done = true;
-                    tx.frag_cnt_tc = 1;
+                    tx.resp_done = tx.stub_data_buffer_reset_tc;
+                    tx.frag_cnt_tc = tx.frag_cnt_tc.saturating_add(1);
                     if let Some(flow) = self.flow {
                         sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToClient as i32);
                     }
@@ -943,17 +937,23 @@ impl DCERPCState {
             let _data = Frame::new(flow, &stream_slice, &cur_i[DCERPC_HDR_LEN as usize..], (fraglen - DCERPC_HDR_LEN) as i64, DCERPCFrameType::Data as u8, None);
         }
         let current_call_id = self.get_hdr_call_id().unwrap_or(0);
+        let pdu = &cur_i[..(fraglen - frag_bytes_consumed) as usize];
+        debug_validate_bug_on!(parsed as usize > pdu.len());
 
         match self.get_hdr_type() {
+            Some(_) if fraglen == DCERPC_HDR_LEN => {
+                // input only consists of the header and that was consumed already
+                SCLogDebug!("Header only PDU");
+            }
             Some(x) => match x {
                 DCERPC_TYPE_BIND | DCERPC_TYPE_ALTER_CONTEXT => {
-                    let retval = self.process_bind_pdu(&cur_i[parsed as usize..]);
+                    let retval = self.process_bind_pdu(&pdu[parsed as usize..]);
                     if retval == -1 {
                         return AppLayerResult::err();
                     }
                 }
                 DCERPC_TYPE_BINDACK | DCERPC_TYPE_ALTER_CONTEXT_RESP => {
-                    let retval = self.process_bindack_pdu(&cur_i[parsed as usize..], current_call_id);
+                    let retval = self.process_bindack_pdu(&pdu[parsed as usize..], current_call_id);
                     if retval == -1 {
                         return AppLayerResult::err();
                     }
@@ -973,7 +973,7 @@ impl DCERPCState {
                     }
                 }
                 DCERPC_TYPE_REQUEST => {
-                    let retval = self.process_request_pdu(&cur_i[parsed as usize..]);
+                    let retval = self.process_request_pdu(&pdu[parsed as usize..]);
                     if retval < 0 {
                         return AppLayerResult::err();
                     }
@@ -993,7 +993,7 @@ impl DCERPCState {
                         }
                     };
                     let retval = self.handle_common_stub(
-                        &cur_i[parsed as usize..],
+                        &pdu[parsed as usize..],
                         0,
                         Direction::ToClient,
                     );
@@ -1032,7 +1032,7 @@ fn evaluate_stub_params(
     if stub_len == 0 {
         return 0;
     }
-    if stub_len == lenleft && (fragtype == 0 || (fragtype & PFC_LAST_FRAG > 0)) {
+    if stub_len == lenleft && (fragtype & PFC_LAST_FRAG > 0) {
         *stub_data_buffer_reset = true;
     }
 
@@ -1208,13 +1208,15 @@ fn register_pattern_probe() -> i8 {
     unsafe {
         if SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_DCERPC,
                                                      b"|05 00|\0".as_ptr() as *const std::os::raw::c_char, 2, 0,
-                                                     Direction::ToServer.into(), Some(probe_tcp), 0, 0) < 0 {
+                                                     Direction::ToServer.into(), Some(probe_tcp),
+                                                     DCERPC_HDR_LEN, DCERPC_HDR_LEN) < 0 {
             SCLogDebug!("TOSERVER => SCAppLayerProtoDetectPMRegisterPatternCSwPP FAILED");
             return -1;
         }
         if SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_DCERPC,
                                                      b"|05 00|\0".as_ptr() as *const std::os::raw::c_char, 2, 0,
-                                                     Direction::ToClient.into(), Some(probe_tcp), 0, 0) < 0 {
+                                                     Direction::ToClient.into(), Some(probe_tcp),
+                                                     DCERPC_HDR_LEN, DCERPC_HDR_LEN) < 0 {
             SCLogDebug!("TOCLIENT => SCAppLayerProtoDetectPMRegisterPatternCSwPP FAILED");
             return -1;
         }
@@ -1671,7 +1673,7 @@ mod tests {
     #[test]
     pub fn test_parse_dcerpc() {
         let request: &[u8] = &[
-            0x05, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+            0x05, 0x00, 0x00, 0x03, 0x10, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0xe8, 0x03, 0x00, 0x00, 0x0b, 0x00, 0x09, 0x00, 0x45, 0x00, 0x2c, 0x00,
             0x4d, 0x00, 0x73, 0x00, 0x53, 0x00, 0x59, 0x00, 0x2a, 0x00, 0x4a, 0x00, 0x7a, 0x00,
             0x3e, 0x00, 0x58, 0x00, 0x21, 0x00, 0x4a, 0x00, 0x30, 0x00, 0x41, 0x00, 0x4b, 0x00,

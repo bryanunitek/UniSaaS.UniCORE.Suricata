@@ -18,20 +18,23 @@
 // written by Giuseppe Longo <giuseppe@glongo.it>
 
 use crate::sdp::parser::{sdp_parse_message, SdpMessage};
-use nom7::bytes::streaming::{tag, take, take_until, take_while, take_while1};
-use nom7::character::streaming::{char, crlf};
+use nom7::branch::alt;
+use nom7::bytes::streaming::{tag, tag_no_case, take, take_until, take_while, take_while1};
+use nom7::character::streaming::{char, crlf, space1};
 use nom7::character::{is_alphabetic, is_alphanumeric, is_digit, is_space};
 use nom7::combinator::{map, map_res, opt};
-use nom7::error::{Error, ErrorKind};
+use nom7::error::Error;
 use nom7::sequence::delimited;
 use nom7::{Err, IResult, Needed};
 use std;
 use std::collections::HashMap;
 
+pub type SipHeaders = HashMap<String, Vec<Vec<u8>>>;
+
 #[derive(Debug)]
 pub struct Header {
     pub name: String,
-    pub value: String,
+    pub value: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -39,13 +42,14 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub version: String,
-    pub headers: HashMap<String, Vec<String>>,
+    pub headers: SipHeaders,
 
     pub request_line_len: u32,
     pub headers_len: u32,
     pub body_offset: u32,
     pub body_len: u32,
     pub body: Option<SdpMessage>,
+    pub invalid_header_value: bool,
 }
 
 #[derive(Debug)]
@@ -53,12 +57,13 @@ pub struct Response {
     pub version: String,
     pub code: String,
     pub reason: String,
-    pub headers: HashMap<String, Vec<String>>,
+    pub headers: SipHeaders,
     pub response_line_len: u32,
     pub headers_len: u32,
     pub body_offset: u32,
     pub body_len: u32,
     pub body: Option<SdpMessage>,
+    pub invalid_header_value: bool,
 }
 
 /**
@@ -94,8 +99,20 @@ fn is_header_name(b: u8) -> bool {
     is_alphanumeric(b) || is_token_char(b)
 }
 
+#[inline]
 fn is_header_value(b: u8) -> bool {
-    is_alphanumeric(b) || is_token_char(b) || b"\"#$&(),/;:<=>?@[]{}()^|~\\\t\n\r ".contains(&b)
+    b.is_ascii_graphic() || !b.is_ascii() || matches!(b, b' ' | b'\t')
+}
+
+/**
+ * Chars that can follow a backslash in a quoted-pair, as defined in RFC3261:
+ * https://www.rfc-editor.org/rfc/rfc3261#section-25.1
+ * A quoted-pair is accepted anywhere in a header value, not only in a
+ * quoted-string or in a comment.
+ */
+#[inline]
+fn is_quoted_pair_char(b: u8) -> bool {
+    matches!(b, 0x00..=0x09 | 0x0B..=0x0C | 0x0E..=0x7F)
 }
 
 fn expand_header_name(h: &str) -> &str {
@@ -122,22 +139,29 @@ pub fn sip_probe_protocol(input: &[u8]) -> IResult<&[u8], ()> {
         return Ok((input, ()));
     }
 
-    if take_until::<_, _, Error<&[u8]>>("SIP/")(i).is_ok() {
-        Ok((input, ()))
-    } else {
-        Err(Err::Error(Error::new(i, ErrorKind::Tag)))
-    }
+    // a request: a method followed by a Request-URI with a scheme used in SIP
+    let (i, _) = parse_method(i)?;
+    let (i, _) = space1(i)?;
+    alt((
+        tag_no_case::<_, _, Error<&[u8]>>("sip:"),
+        tag_no_case("sips:"),
+        tag_no_case("tel:"),
+        tag_no_case("urn:"),
+        tag_no_case("pres:"),
+        tag_no_case("im:"),
+    ))(i)?;
+    Ok((input, ()))
 }
 
 pub fn parse_request(oi: &[u8]) -> IResult<&[u8], Request> {
     let (i, method) = parse_method(oi)?;
-    let (i, _) = char(' ')(i)?;
+    let (i, _) = take_while1(|c: u8| c == b' ')(i)?;
     let (i, path) = parse_request_uri(i)?;
-    let (i, _) = char(' ')(i)?;
+    let (i, _) = take_while1(|c: u8| c == b' ')(i)?;
     let (i, version) = parse_version(i)?;
     let (hi, _) = crlf(i)?;
     let request_line_len = oi.len() - hi.len();
-    let (phi, headers) = parse_headers(hi)?;
+    let (phi, (headers, invalid_header_value)) = parse_headers(hi)?;
     let headers_len = hi.len() - phi.len();
     let (bi, _) = crlf(phi)?;
     let body_offset = oi.len() - bi.len();
@@ -155,19 +179,20 @@ pub fn parse_request(oi: &[u8]) -> IResult<&[u8], Request> {
             body_offset: body_offset as u32,
             body_len: bi.len() as u32,
             body,
+            invalid_header_value,
         },
     ))
 }
 
 pub fn parse_response(oi: &[u8]) -> IResult<&[u8], Response> {
     let (i, version) = parse_version(oi)?;
-    let (i, _) = char(' ')(i)?;
+    let (i, _) = take_while1(|c: u8| c == b' ')(i)?;
     let (i, code) = parse_code(i)?;
-    let (i, _) = char(' ')(i)?;
+    let (i, _) = take_while1(|c: u8| c == b' ')(i)?;
     let (i, reason) = parse_reason(i)?;
     let (hi, _) = crlf(i)?;
     let response_line_len = oi.len() - hi.len();
-    let (phi, headers) = parse_headers(hi)?;
+    let (phi, (headers, invalid_header_value)) = parse_headers(hi)?;
     let headers_len = hi.len() - phi.len();
     let (bi, _) = crlf(phi)?;
     let body_offset = oi.len() - bi.len();
@@ -185,6 +210,7 @@ pub fn parse_response(oi: &[u8]) -> IResult<&[u8], Response> {
             body_offset: body_offset as u32,
             body_len: bi.len() as u32,
             body,
+            invalid_header_value,
         },
     ))
 }
@@ -222,26 +248,24 @@ fn header_name(i: &[u8]) -> IResult<&[u8], &str> {
 }
 
 #[inline]
-fn header_value(i: &[u8]) -> IResult<&[u8], &str> {
-    map_res(parse_header_value, std::str::from_utf8)(i)
-}
-
-#[inline]
 fn hcolon(i: &[u8]) -> IResult<&[u8], char> {
     delimited(take_while(is_space), char(':'), take_while(is_space))(i)
 }
 
-fn message_header(i: &[u8]) -> IResult<&[u8], Header> {
+fn message_header(i: &[u8]) -> IResult<&[u8], (Header, bool)> {
     let (i, n) = map(header_name, expand_header_name)(i)?;
     let (i, _) = hcolon(i)?;
-    let (i, v) = header_value(i)?;
+    let (i, (v, invalid)) = parse_header_value(i)?;
     let (i, _) = crlf(i)?;
     Ok((
         i,
-        Header {
-            name: String::from(n),
-            value: String::from(v),
-        },
+        (
+            Header {
+                name: String::from(n),
+                value: v.to_vec(),
+            },
+            invalid,
+        ),
     ))
 }
 
@@ -254,8 +278,9 @@ pub fn sip_headers_complete(i: &[u8]) -> bool {
     take_until::<_, _, Error<&[u8]>>("\r\n\r\n")(i).is_ok()
 }
 
-pub fn parse_headers(mut input: &[u8]) -> IResult<&[u8], HashMap<String, Vec<String>>> {
-    let mut headers_map: HashMap<String, Vec<String>> = HashMap::new();
+pub fn parse_headers(mut input: &[u8]) -> IResult<&[u8], (SipHeaders, bool)> {
+    let mut headers_map: SipHeaders = HashMap::new();
+    let mut invalid_value = false;
     loop {
         match crlf(input) as IResult<&[u8], _> {
             Ok((_, _)) => {
@@ -265,7 +290,8 @@ pub fn parse_headers(mut input: &[u8]) -> IResult<&[u8], HashMap<String, Vec<Str
             Err(Err::Failure(_)) => {}
             Err(Err::Incomplete(e)) => return Err(Err::Incomplete(e)),
         };
-        let (rest, header) = message_header(input)?;
+        let (rest, (header, invalid)) = message_header(input)?;
+        invalid_value |= invalid;
         headers_map
             .entry(header.name)
             .or_default()
@@ -273,45 +299,48 @@ pub fn parse_headers(mut input: &[u8]) -> IResult<&[u8], HashMap<String, Vec<Str
         input = rest;
     }
 
-    Ok((input, headers_map))
+    Ok((input, (headers_map, invalid_value)))
 }
 
-fn parse_header_value(buf: &[u8]) -> IResult<&[u8], &[u8]> {
+fn parse_header_value(buf: &[u8]) -> IResult<&[u8], (&[u8], bool)> {
     let mut end_pos = 0;
-    let mut trail_spaces = 0;
     let mut idx = 0;
+    let mut invalid = false;
+    let mut non_ascii = false;
     while idx < buf.len() {
         match buf[idx] {
-            b'\n' => {
-                idx += 1;
-                if idx >= buf.len() {
-                    return Err(Err::Incomplete(Needed::new(1)));
-                }
-                match buf[idx] {
-                    b' ' | b'\t' => {
-                        idx += 1;
-                        continue;
+            b'\n' if idx > 0 && buf[idx - 1] == b'\r' => match buf.get(idx + 1) {
+                None => return Err(Err::Incomplete(Needed::new(1))),
+                Some(b' ' | b'\t') => {}
+                Some(_) => {
+                    let value = &buf[..end_pos];
+                    if non_ascii && std::str::from_utf8(value).is_err() {
+                        invalid = true;
                     }
-                    _ => {
-                        return Ok((&buf[(end_pos + trail_spaces)..], &buf[..end_pos]));
-                    }
+                    return Ok((&buf[idx - 1..], (value, invalid)));
                 }
+            },
+            b' ' | b'\t' => {}
+            b'\r' if matches!(buf.get(idx + 1), Some(b'\n') | None) => {}
+            b'\\' => {
+                if idx + 1 < buf.len() && is_quoted_pair_char(buf[idx + 1]) {
+                    idx += 1;
+                }
+                end_pos = idx + 1;
             }
-            b' ' | b'\t' => {
-                trail_spaces += 1;
-            }
-            b'\r' => {}
             b => {
-                trail_spaces = 0;
-                if !is_header_value(b) {
-                    return Err(Err::Error(Error::new(buf, ErrorKind::IsNot)));
+                // a CR or LF that is not part of a CRLF belongs to the value
+                if !b.is_ascii() {
+                    non_ascii = true;
+                } else if !is_header_value(b) {
+                    invalid = true;
                 }
                 end_pos = idx + 1;
             }
         }
         idx += 1;
     }
-    Ok((&b""[..], buf))
+    Err(Err::Incomplete(Needed::new(1)))
 }
 
 #[cfg(test)]
@@ -332,7 +361,7 @@ mod tests {
         assert_eq!(req.method, "REGISTER");
         assert_eq!(req.path, "sip:sip.cybercity.dk");
         assert_eq!(req.version, "SIP/2.0");
-        assert_eq!(req.headers["Content-Length"].first().unwrap(), "0");
+        assert_eq!(req.headers["Content-Length"].first().unwrap(), b"0");
     }
 
     #[test]
@@ -348,7 +377,7 @@ mod tests {
         assert_eq!(req.method, "REGISTER");
         assert_eq!(req.path, "sip:sip.cybercity.dk");
         assert_eq!(req.version, "SIP/2.0");
-        assert_eq!(req.headers["Content-Length"].first().unwrap(), "4");
+        assert_eq!(req.headers["Content-Length"].first().unwrap(), b"4");
         assert_eq!(body, "ABCD".as_bytes());
     }
 
@@ -358,7 +387,149 @@ mod tests {
                           From: <sip:voi18063@sip.cybercity.dk>\x00\r\n\
                           \r\n";
 
-        assert!(matches!(parse_request(buf), Err(Err::Error(_))));
+        let (_, req) = parse_request(buf).expect("parsing failed");
+        assert!(req.invalid_header_value);
+        assert_eq!(req.method, "REGISTER");
+    }
+
+    #[test]
+    fn test_parse_request_header_value_stray_cr() {
+        let buf: &[u8] = b"REGISTER sip:sip.cybercity.dk SIP/2.0\r\n\
+                          X-First: a\r\r\n\
+                          X-Second: a\r \r\n\
+                          Content-Length: 0\r\n\
+                          \r\n";
+
+        let (rem, req) = parse_request(buf).expect("parsing failed");
+        assert!(req.invalid_header_value);
+        assert_eq!(req.headers["X-First"].first().unwrap(), b"a\r");
+        assert_eq!(req.headers["X-Second"].first().unwrap(), b"a\r");
+        assert_eq!(req.headers["Content-Length"].first().unwrap(), b"0");
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn test_parse_request_header_value_bare_lf() {
+        let buf: &[u8] = b"REGISTER sip:sip.cybercity.dk SIP/2.0\r\n\
+                          X-First: a\nY: b\r\n\
+                          X-Second: a\r\n \r\n\
+                          Content-Length: 0\r\n\
+                          \r\n";
+
+        let (rem, req) = parse_request(buf).expect("parsing failed");
+        assert!(req.invalid_header_value);
+        assert_eq!(req.headers["X-First"].first().unwrap(), b"a\nY: b");
+        assert_eq!(req.headers["X-Second"].first().unwrap(), b"a");
+        assert_eq!(req.headers["Content-Length"].first().unwrap(), b"0");
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn test_parse_request_utf8_header_value() {
+        let buf: &[u8] = "REGISTER sip:sip.cybercity.dk SIP/2.0\r\n\
+                          From: \"M\u{fc}ller\" <sip:voi18063@sip.cybercity.dk>\r\n\
+                          \r\n"
+            .as_bytes();
+
+        let (_, req) = parse_request(buf).expect("parsing failed");
+        assert!(!req.invalid_header_value);
+    }
+
+    #[test]
+    fn test_parse_header_value_bare_cr_lf() {
+        // a folded value is valid
+        let (rem, (v, invalid)) = parse_header_value(b"a\r\n b\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\r\n b");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(!invalid);
+
+        // bare CR
+        let (_, (v, invalid)) = parse_header_value(b"a\rInjected: x\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\rInjected: x");
+        assert!(invalid);
+
+        // bare CR right before the line end
+        let (rem, (v, invalid)) = parse_header_value(b"a\r\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\r");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(invalid);
+
+        // bare CR followed by a trailing space
+        let (rem, (v, invalid)) = parse_header_value(b"a\r \r\nTo: x").unwrap();
+        assert_eq!(v, b"a\r");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(invalid);
+
+        // a whitespace-only continuation line is a valid fold
+        let (rem, (v, invalid)) = parse_header_value(b"a\r\n \r\nTo: x").unwrap();
+        assert_eq!(v, b"a");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(!invalid);
+
+        // a bare LF doesn't end the value
+        let (rem, (v, invalid)) = parse_header_value(b"a\nY: b\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\nY: b");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(invalid);
+
+        // fold with a bare LF
+        let (_, (v, invalid)) = parse_header_value(b"a\n b\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\n b");
+        assert!(invalid);
+    }
+
+    #[test]
+    fn test_parse_response_invalid_header_value() {
+        let buf: &[u8] = b"SIP/2.0 200 OK\r\n\
+                          X-Bad: \xff\xfe\r\n\
+                          Content-Length: 0\r\n\
+                          \r\n";
+
+        let (rem, resp) = parse_response(buf).expect("parsing failed");
+        assert!(resp.invalid_header_value);
+        assert_eq!(resp.headers["X-Bad"].first().unwrap(), b"\xff\xfe");
+        assert_eq!(resp.code, "200");
+        assert_eq!(resp.headers["Content-Length"].first().unwrap(), b"0");
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn test_parse_header_value_quoted_pair() {
+        let valid: [(&[u8], &[u8]); 5] = [
+            // a quoted-pair can escape a control char or a backslash
+            (b"\"a\\\x00\\\x7f\\\\\"\r\nX", b"\"a\\\x00\\\x7f\\\\\""),
+            // an escaped trailing space is part of the value
+            (b"a\\ \r\nX", b"a\\ "),
+            // a backslash does not escape CR or a non-ASCII byte
+            (b"C:\\\r\nX", b"C:\\"),
+            (b"C:\\\xc3\xa9\r\nX", b"C:\\\xc3\xa9"),
+            // non-ASCII bytes that are valid UTF-8
+            (b"caf\xc3\xa9\r\nX", b"caf\xc3\xa9"),
+        ];
+        for (i, val) in valid {
+            let (rem, (v, invalid)) = parse_header_value(i).expect("parsing failed");
+            assert_eq!(v, val);
+            assert_eq!(rem, &i[val.len()..]);
+            assert!(!invalid);
+        }
+
+        let bad: [(&[u8], &[u8]); 6] = [
+            // control chars that are not escaped are invalid
+            (b"\"a\\\\\x00\"\r\nX", b"\"a\\\\\x00\""),
+            (b"a\x01\r\nX", b"a\x01"),
+            (b"a\x7f\r\nX", b"a\x7f"),
+            // a backslash does not escape LF
+            (b"C:\\\nX\r\nY", b"C:\\\nX"),
+            // non-ASCII bytes must be valid UTF-8
+            (b"caf\xe9\r\nX", b"caf\xe9"),
+            (b"a\\\xff\r\nX", b"a\\\xff"),
+        ];
+        for (i, val) in bad {
+            let (rem, (v, invalid)) = parse_header_value(i).expect("parsing failed");
+            assert_eq!(v, val);
+            assert_eq!(rem, &i[val.len()..]);
+            assert!(invalid);
+        }
     }
 
     #[test]
@@ -396,6 +567,72 @@ mod tests {
     }
 
     #[test]
+    fn test_probe_sip_request_scheme() {
+        let buf = b"OPTIONS sip:bob@example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(&buf[..12]).is_ok());
+        assert!(matches!(
+            sip_probe_protocol(&buf[..8]),
+            Err(Err::Incomplete(_))
+        ));
+        assert!(matches!(
+            sip_probe_protocol(&buf[..10]),
+            Err(Err::Incomplete(_))
+        ));
+        let buf = b"UPDATE SIPS:bob@example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONS tel:+15551234567 SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        assert!(matches!(
+            sip_probe_protocol(&buf[..10]),
+            Err(Err::Incomplete(_))
+        ));
+        let buf = b"SUBSCRIBE urn:service:sos SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"SUBSCRIBE pres:bob@example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONS im:bob@example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONS sipx:bob@example.com SIP/2.0\r\n";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+        let buf = b"OPTIONS imap://example.com/ SIP/2.0\r\n";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+    }
+
+    #[test]
+    fn test_probe_http_request() {
+        let buf = b"OPTIONS * HTTP/1.1\r\n";
+        assert!(matches!(sip_probe_protocol(&buf[..9]), Err(Err::Error(_))));
+        let buf = b"UPDATE /SIP/2.0 HTTP/1.1\r\n";
+        assert!(matches!(sip_probe_protocol(&buf[..8]), Err(Err::Error(_))));
+        let buf = b"UPDATE http://example.com/ SIP/2.0\r\n";
+        assert!(matches!(sip_probe_protocol(&buf[..8]), Err(Err::Error(_))));
+        let buf = b"OPTIONS\t/ HTTP/1.1\r\n";
+        assert!(matches!(sip_probe_protocol(&buf[..9]), Err(Err::Error(_))));
+        let buf = b"OPTIONS rtsp://example.com/ RTSP/1.0\r\n";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+        let buf = b"ACK\x00\x01";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+    }
+
+    #[test]
+    fn test_probe_sip_request_non_ascii() {
+        let buf = b"ACKSIP\xff";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+        let buf = b"OPTIONS \x80";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+    }
+
+    #[test]
+    fn test_probe_sip_request_separator() {
+        let buf = b"OPTIONS\tsip:sip.example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONS  sip:sip.example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONSsip:sip.example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_err());
+    }
+
+    #[test]
     fn test_probe_sip_response() {
         let buf = b"SIP/2.0 200 OK\r\n";
         assert!(sip_probe_protocol(buf).is_ok());
@@ -417,11 +654,11 @@ mod tests {
         assert_eq!(req.version, "SIP/2.0");
         assert_eq!(
             req.headers["Route"].first().unwrap(),
-            "<sip:bob@biloxi.com>"
+            b"<sip:bob@biloxi.com>"
         );
         assert_eq!(
             req.headers["Route"].get(1).unwrap(),
-            "<sip:carol@chicago.com>"
+            b"<sip:carol@chicago.com>"
         );
     }
 
@@ -461,5 +698,26 @@ mod tests {
         assert_eq!(resp.body_offset as usize, body_offset);
         assert_eq!(resp.body_len, 65536);
         assert_eq!(rem, &body[..]);
+    }
+
+    #[test]
+    fn test_parse_request_many_spaces() {
+        let buf: &[u8] = b"UPDATE sip:192.168.43.100;transport=TCP   SIP/2.0\r\n\
+                          Content-Length: 0\r\n\
+                          \r\n";
+
+        let (_, req) = parse_request(buf).expect("parsing failed");
+        assert_eq!(req.method, "UPDATE");
+        assert_eq!(req.path, "sip:192.168.43.100;transport=TCP");
+        assert_eq!(req.version, "SIP/2.0");
+    }
+
+    #[test]
+    fn test_parse_response_many_spaces() {
+        let buf: &[u8] = b"SIP/2.0  200  OK\r\n\r\n";
+
+        let (_, resp) = parse_response(buf).expect("parsing failed");
+        assert_eq!(resp.code, "200");
+        assert_eq!(resp.reason, "OK");
     }
 }

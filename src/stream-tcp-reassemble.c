@@ -45,6 +45,7 @@
 #include "util-print.h"
 #include "util-host-os-info.h"
 #include "util-unittest-helper.h"
+#include "util-misc.h"
 #include "util-byte.h"
 #include "util-device-private.h"
 
@@ -70,6 +71,10 @@
 #include "util-profiling.h"
 #include "util-validate.h"
 #include "util-exception-policy.h"
+
+/* Upper bound for stream.reassembly.max-regions: the region list is walked on
+ * region creation, so the count bounds an insert's cost. */
+#define STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP 256
 
 #ifdef DEBUG
 static SCMutex segment_pool_memuse_mutex;
@@ -223,6 +228,59 @@ static void *ReassembleCalloc(size_t n, size_t size)
     return ptr;
 }
 
+static void StreamTcpReassembleExceptionPolicyStatsIncr(
+        ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, enum ExceptionPolicy policy);
+
+/** \brief report and act on a stream that hit the region size limit
+ *
+ * The stream's window is bigger than the region we are willing to hold, so
+ * every further insert for this window fails. Make it loud once per flow so a
+ * limit that is too low for the deployment is visible, and let the stop policy
+ * release the buffer instead of leaving it around until the flow ends. The
+ * region limit is a reassembly memory limit, so it uses the reassembly memcap
+ * policy: drop-flow in IPS, ignore in IDS unless an exception-policy is set. */
+void StreamTcpRegionSizePolicy(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, Packet *p)
+{
+    if (p->flow == NULL || p->flow->protoctx == NULL)
+        return;
+    TcpSession *ssn = (TcpSession *)p->flow->protoctx;
+    const enum ExceptionPolicy policy = stream_config.reassembly_memcap_policy;
+    /* per packet actions (drop-packet, pass-packet) have to apply to every
+     * refused insert, not only the first one for the flow. Applying a no-op
+     * policy would still tag the flow with the reassembly memcap exception
+     * target, so only call it for an actual action. */
+    if (policy != EXCEPTION_POLICY_NOT_SET) {
+        ExceptionPolicyApply(p, policy, PKT_DROP_REASON_STREAM_REASSEMBLY);
+        StreamTcpReassembleExceptionPolicyStatsIncr(tv, ra_ctx, policy);
+    }
+
+    if (ssn->flags & STREAMTCP_FLAG_REGION_SIZE)
+        return;
+    ssn->flags |= STREAMTCP_FLAG_REGION_SIZE;
+
+    /* the limit is on by default: keep it visible without letting a few
+     * streams flood the log */
+    static thread_local time_t last_warn;
+    const time_t now = time(NULL);
+    if (last_warn == 0 || now - last_warn >= 10) {
+        last_warn = now;
+        SCLogWarning("reassembly region limit (max-region-size %" PRIu32
+                     ", max-regions %u) reached, applying the reassembly memcap-policy %s",
+                stream_config.sbcnf.max_region_size, stream_config.sbcnf.max_regions,
+                ExceptionPolicyEnumToString(policy, false));
+    } else {
+        SCLogDebug("stream %p: reassembly region size limit reached", ssn);
+    }
+    if (policy == EXCEPTION_POLICY_DROP_FLOW || policy == EXCEPTION_POLICY_REJECT ||
+            policy == EXCEPTION_POLICY_REJECT_BOTH || policy == EXCEPTION_POLICY_BYPASS_FLOW ||
+            policy == EXCEPTION_POLICY_PASS_FLOW) {
+        /* ask for reassembly to stop: the next prune releases the buffer once
+         * the raw path caught up, instead of holding it until the flow ends */
+        StreamTcpSetSessionNoReassemblyFlag(ssn, 0);
+        StreamTcpSetSessionNoReassemblyFlag(ssn, 1);
+    }
+}
+
 /*
     void *(*Realloc)(void *ptr, size_t orig_size, size_t size);
 */
@@ -299,8 +357,6 @@ static void *TcpSegmentPoolAlloc(void)
                 return NULL;
             }
         }
-
-        StreamTcpReassembleIncrMemuse(memuse);
     } else {
         seg->pcap_hdr_storage = NULL;
     }
@@ -324,6 +380,13 @@ static int TcpSegmentPoolInit(void *data, void *initdata)
                 sizeof(TcpSegmentPcapHdrStorage) + sizeof(char) * TCPSEG_PKT_HDR_DEFAULT_SIZE;
         seg->pcap_hdr_storage = pcap_hdr;
         if (StreamTcpReassembleCheckMemcap(sizeof(TcpSegment) + memuse) == 0) {
+            /* the pool frees the segment without calling
+             * TcpSegmentPoolCleanup(), so free the storage here */
+            if (pcap_hdr != NULL) {
+                SCFree(pcap_hdr->pkt_hdr);
+                SCFree(pcap_hdr);
+                seg->pcap_hdr_storage = NULL;
+            }
             return 0;
         }
         StreamTcpReassembleIncrMemuse(memuse);
@@ -469,6 +532,24 @@ int StreamTcpAppLayerIsDisabled(Flow *f)
     return (ssn->flags & STREAMTCP_FLAG_APP_LAYER_DISABLED);
 }
 
+/* Bound a configured stream.reassembly.max-regions; 0 and values above the cap
+ * are refused with a warning. Separate from the config reader so the boundary is
+ * unit-testable. */
+static uint16_t StreamTcpReassembleMaxRegionsCap(uint16_t want)
+{
+    if (want == 0 || want > STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP) {
+        if (want == 0) {
+            SCLogWarning("max-regions 0 is no longer unlimited: using %u",
+                    STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP);
+        } else {
+            SCLogWarning("max-regions %" PRIu16 " is out of range: using %u", want,
+                    STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP);
+        }
+        return STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP;
+    }
+    return want;
+}
+
 static int StreamTcpReassemblyConfig(bool quiet)
 {
     uint32_t segment_prealloc = 2048;
@@ -476,12 +557,10 @@ static int StreamTcpReassemblyConfig(bool quiet)
     if (seg) {
         uint32_t prealloc = 0;
         if (StringParseUint32(&prealloc, 10, (uint16_t)strlen(seg->val), seg->val) < 0) {
-            SCLogError("segment-prealloc of "
-                       "%s is invalid",
-                    seg->val);
-            return -1;
+            SCLogError("segment-prealloc of %s is invalid, using %u", seg->val, segment_prealloc);
+        } else {
+            segment_prealloc = prealloc;
         }
-        segment_prealloc = prealloc;
     }
     if (!quiet)
         SCLogConfig("stream.reassembly \"segment-prealloc\": %u", segment_prealloc);
@@ -501,18 +580,59 @@ static int StreamTcpReassemblyConfig(bool quiet)
     if (mr) {
         uint16_t max_r = 0;
         if (StringParseUint16(&max_r, 10, (uint16_t)strlen(mr->val), mr->val) < 0) {
-            SCLogError("max-regions %s is invalid", mr->val);
-            return -1;
+            SCLogError("max-regions %s is invalid, using %u", mr->val, max_regions);
+        } else {
+            max_regions = StreamTcpReassembleMaxRegionsCap(max_r);
         }
-        max_regions = max_r;
     }
     if (!quiet)
         SCLogConfig("stream.reassembly \"max-regions\": %u", max_regions);
+
+    /* on by default: bounds a region to what still fits a typical
+     * bandwidth-delay product, 0 in the config disables it */
+    uint32_t max_region_size = 4 * 1024 * 1024;
+    SCConfNode *mrs = SCConfGetNode("stream.reassembly.max-region-size");
+    if (mrs) {
+        if (ParseSizeStringU32(mrs->val, &max_region_size) < 0) {
+            FatalError("stream.reassembly.max-region-size \"%s\" is invalid", mrs->val);
+        }
+        /* below the allocation quantum no insert can ever succeed, above the
+         * hard limit of GrowRegionToSize() it is pointless */
+        if (max_region_size > BIT_U32(30)) {
+            FatalError("stream.reassembly.max-region-size \"%s\" is too large, "
+                       "use 0 to disable or at most 1 GiB",
+                    mrs->val);
+        }
+        if (max_region_size != 0 && max_region_size < 2048) {
+            FatalError("stream.reassembly.max-region-size \"%s\" is too small, "
+                       "use 0 to disable or at least 2048",
+                    mrs->val);
+        }
+    }
+    if (max_region_size != 0) {
+        if (max_region_size < 64 * 1024) {
+            SCLogWarning("stream.reassembly.max-region-size %" PRIu32
+                         " is small: inserts that do not fit are dropped, which can"
+                         " effectively disable reassembly",
+                    max_region_size);
+        }
+        const uint64_t flow_bound = (uint64_t)max_region_size * max_regions;
+        const uint64_t memcap = SC_ATOMIC_GET(stream_config.reassembly_memcap);
+        if (memcap != 0 && flow_bound > memcap / 8) {
+            SCLogWarning("stream.reassembly.max-region-size x max-regions lets one"
+                         " stream store %" PRIu64 " MiB behind holes, more than 1/8 of the"
+                         " %" PRIu64 " MiB reassembly memcap",
+                    flow_bound / (1024 * 1024), memcap / (1024 * 1024));
+        }
+    }
+    if (!quiet)
+        SCLogConfig("stream.reassembly \"max-region-size\": %" PRIu32, max_region_size);
 
     stream_config.prealloc_segments = segment_prealloc;
     stream_config.sbcnf.buf_size = 2048;
     stream_config.sbcnf.max_regions = max_regions;
     stream_config.sbcnf.region_gap = STREAMING_BUFFER_REGION_GAP_DEFAULT;
+    stream_config.sbcnf.max_region_size = max_region_size;
     stream_config.sbcnf.Calloc = ReassembleCalloc;
     stream_config.sbcnf.Realloc = StreamTcpReassembleRealloc;
     stream_config.sbcnf.Free = ReassembleFree;
@@ -733,6 +853,372 @@ uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream)
     return stream->sb.sbb_size;
 }
 
+/** \brief the octet this packet's urgent pointer names, and where it lives
+ *
+ *  RFC 6093 3.1: the endpoint drops the octet at `SEQ + URG_PTR - 1`. The pointer
+ *  is a sequence, not an index, so the octet need not be in this packet: aimed
+ *  beyond the data on the wire it names one still to come, and a receiver with
+ *  `SO_OOBINLINE` off takes it aside when it arrives (Linux `TCP_URG_NOTYET`) in a
+ *  packet that carries no URG at all.
+ *
+ *  \param stream the receiving side: the 0 and beyond-the-data cases are Linux only
+ *  \param seq wire sequence of the octet named
+ *  \param idx offset of that octet in this packet's payload, when `*in_seg`
+ *  \param in_seg true when the octet is in this packet
+ *  \retval true if a policy takes octets aside at all
+ */
+static bool StreamTcpUrgPointer(const TcpStream *stream, const Packet *p, const TCPHdr *tcph,
+        uint32_t *seq, uint16_t *idx, bool *in_seg)
+{
+    *in_seg = false;
+    *idx = 0;
+    if (!(tcph->th_flags & TH_URG))
+        return false;
+    const uint16_t urg_ptr = SCNtohs(tcph->th_urp);
+    if (stream_config.urgent_policy != TCP_STREAM_URGENT_OOB &&
+            stream_config.urgent_policy != TCP_STREAM_URGENT_GAP)
+        return false;
+    /* BSD takes an octet only for 0 < URG_PTR <= len */
+    if (stream->os_policy != OS_POLICY_LINUX && stream->os_policy != OS_POLICY_OLD_LINUX &&
+            (urg_ptr == 0 || urg_ptr > p->payload_len))
+        return false;
+    /* tcp_check_urg() only decrements a non-zero pointer, so 0 names the first
+     * octet as 1 does rather than the one before the segment */
+    const uint16_t off = urg_ptr ? (uint16_t)(urg_ptr - 1) : 0;
+    *seq = TCP_GET_RAW_SEQ(tcph) + off;
+    if (urg_ptr == 0) {
+        *in_seg = p->payload_len > 0;
+    } else if (urg_ptr <= p->payload_len) {
+        *idx = off;
+        *in_seg = true;
+    }
+    return true;
+}
+
+/** \brief does this packet hold an octet out of band, and which one
+ *
+ *  The policies that take an octet aside remove it from what the packet
+ *  contributes to the stream, so both the sequence arithmetic and the length
+ *  have to know about it. One answer for both, so the reassembly insert and the
+ *  raw detection window cannot disagree. An octet named beyond this packet is
+ *  not answered here; see StreamTcpUrgPendingApply().
+ */
+static bool StreamTcpUrgHasHole(
+        const TcpStream *stream, const Packet *p, const TCPHdr *tcph, uint16_t *idx)
+{
+    uint32_t seq = 0;
+    bool in_seg = false;
+    return StreamTcpUrgPointer(stream, p, tcph, &seq, idx, &in_seg) && in_seg;
+}
+
+/** \brief first live hole at or above a sequence, ascending, by wire sequence
+ *
+ *  The list is the holes still in the window; one the stream moved past folds
+ *  into the total and needs no entry, which is what keeps the answer exact for
+ *  any sequence space. All entries lie inside one window of the key, so the
+ *  signed difference SEQ_LT uses is monotone over the list and bisecting it is
+ *  sound even where the window straddles the wrap.
+ */
+static uint32_t StreamTcpUrgHoleAtOrAfter(const TcpUrgHoles *h, uint32_t seq)
+{
+    if (h == NULL)
+        return 0;
+    uint32_t lo = 0, hi = h->holes;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        if (SEQ_LT(h->seq[mid], seq))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static void StreamTcpUrgFold(TcpSession *ssn, uint8_t direction, TcpStream *stream)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
+    if (h == NULL)
+        return;
+    if (h->pending && SEQ_LT(h->pending_seq, stream->base_seq)) {
+        /* the octet went by without the promise being kept, because the packet
+         * that brought it never reached reassembly. Kept now it would take an
+         * octet from a much later packet, so it is spent. Same left edge as the
+         * holes below use, so the two stay in step. */
+        h->pending = 0;
+    }
+    const uint32_t i = StreamTcpUrgHoleAtOrAfter(h, stream->base_seq);
+    if (i == 0)
+        return;
+    h->holes -= i;
+    if (h->holes == 0) {
+        if (h->alloc > TCP_STREAM_URGENT_HOLES_STEP) {
+            /* a direction with no hole left in the window should not hold
+             * megabytes: give the growth back, keep node and small block */
+            StreamTcpDecrMemuse((uint64_t)h->alloc * sizeof(uint32_t));
+            SCFree(h->seq);
+            h->seq = NULL;
+            h->alloc = 0;
+        }
+        return;
+    }
+    memmove(h->seq, h->seq + i, h->holes * sizeof(uint32_t));
+}
+
+static bool StreamTcpUrgHoleSeen(const TcpUrgHoles *h, uint32_t seq)
+{
+    const uint32_t i = StreamTcpUrgHoleAtOrAfter(h, seq);
+    return h != NULL && i < h->holes && SEQ_EQ(h->seq[i], seq);
+}
+
+/* holes an insert may move. Inserts keep the list sorted, so this bounds their
+ * cost; data in order appends and moves none. */
+#define TCP_STREAM_URGENT_HOLES_MOVE_MAX 256
+
+/** \brief note a newly accepted hole
+ *
+ *  \retval false if the state could not be created, the insert would move too
+ *          many holes or the list could not be grown, in which case nothing is
+ *          noted.
+ */
+static bool StreamTcpUrgHoleAdd(TcpSession *ssn, uint8_t direction, uint32_t seq)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, true);
+    if (h == NULL)
+        return false;
+    const uint32_t at = StreamTcpUrgHoleAtOrAfter(h, seq);
+    if (h->holes - at > TCP_STREAM_URGENT_HOLES_MOVE_MAX)
+        return false;
+    if (h->holes == h->alloc) {
+        uint32_t want = h->alloc ? h->alloc * 2 : TCP_STREAM_URGENT_HOLES_STEP;
+        if (want > UINT16_MAX + 1U)
+            want = UINT16_MAX + 1U; /* the budget cannot spend more holes than this */
+        const uint64_t grow = (uint64_t)(want - h->alloc) * sizeof(uint32_t);
+        if (StreamTcpCheckMemcap(grow) == 0)
+            return false;
+        uint32_t *grown = SCRealloc(h->seq, want * sizeof(uint32_t));
+        if (grown == NULL)
+            return false;
+        h->seq = grown;
+        StreamTcpIncrMemuse(grow);
+        h->alloc = want;
+    }
+    if (at < h->holes) {
+        memmove(h->seq + at + 1, h->seq + at, (h->holes - at) * sizeof(uint32_t));
+    }
+    h->seq[at] = seq;
+    h->holes++;
+    return true;
+}
+
+/** \brief is the budget spent, or would a hole at \param seq move too many:
+ *         then the limit policy decides */
+static bool StreamTcpUrgAtLimit(const TcpUrgHoles *h, uint16_t total, uint32_t seq)
+{
+    return total == UINT16_MAX || (h != NULL && h->holes - StreamTcpUrgHoleAtOrAfter(h, seq) >
+                                                        TCP_STREAM_URGENT_HOLES_MOVE_MAX);
+}
+
+/** \brief the stream sequence of a wire sequence
+ *
+ *  A hole at or above `seq` does not move it, one below does, so the shift is the
+ *  total minus the live holes at or above it. Adding a hole this packet names
+ *  raises the total and the at-or-above count together, so the answer does not
+ *  depend on whether the hole was noted yet. A hole that folded out of the list
+ *  is below base_seq, so it is below anything still being placed.
+ */
+static uint32_t StreamTcpUrgSeq(const TcpUrgHoles *h, uint16_t total, uint32_t seq)
+{
+    if (total == 0)
+        return seq;
+    const uint32_t at_or_above = (h != NULL ? h->holes : 0) - StreamTcpUrgHoleAtOrAfter(h, seq);
+    return seq - (uint32_t)(total - at_or_above);
+}
+
+/** \brief is data stored at or above the octet at wire sequence \param seq
+ *
+ *  Stored segments do not move, so a hole there shifts nothing that is stored: one
+ *  below stored data strands the direction, one inside data stored before, as a
+ *  retransmission names it, leaves the stored copy one octet off. Either way the
+ *  octet stays in band. Below rcv_nxt the endpoint ignores the pointer as well.
+ */
+static bool StreamTcpUrgStored(
+        TcpSession *ssn, uint8_t direction, const TcpStream *stream, uint16_t total, uint32_t seq)
+{
+    if (!STREAM_HAS_SEEN_DATA(stream))
+        return false;
+    const uint32_t spos = StreamTcpUrgSeq(StreamTcpUrgStateGet(ssn, direction, false), total, seq);
+    return SEQ_LT(spos, stream->segs_right_edge);
+}
+
+/** \brief a pointer named an octet not on the wire yet: promise to take it aside
+ *
+ *  One promise per direction, the way an endpoint holds one urgent marker: a newer
+ *  pointer replaces an older one whether or not the older octet ever arrived.
+ *  Only `oob` tracks octets by sequence, so only `oob` can wait for one; `gap`
+ *  holds back the tail of a segment and has nothing to keep.
+ *
+ *  A pointer can also name an octet the stream already holds: out of order data, or
+ *  a range below one already placed. Taking that one aside would move octets an
+ *  application has read, so no promise is made and the event says the streams differ.
+ */
+static void StreamTcpUrgPendingArm(TcpSession *ssn, uint8_t direction, TcpStream *stream, Packet *p,
+        uint16_t total, uint32_t seq)
+{
+    if (stream_config.urgent_policy != TCP_STREAM_URGENT_OOB)
+        return;
+    if (total == UINT16_MAX)
+        return; /* the budget is spent; the limit policy alone decides from here */
+    if (StreamTcpUrgStored(ssn, direction, stream, total, seq)) {
+        SCLogDebug("urgent: no promise for octet %u, the stream holds up to %u", seq,
+                stream->segs_right_edge);
+        StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT);
+        return;
+    }
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, true);
+    if (h == NULL)
+        return;
+    h->pending = 1;
+    h->pending_seq = seq;
+}
+
+/** \brief drop a promise, keeping no hole for it */
+static void StreamTcpUrgPendingDrop(TcpSession *ssn, uint8_t direction)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
+    if (h != NULL)
+        h->pending = 0;
+}
+
+/** \brief keep a promise whose octet this packet does not leave behind
+ *
+ *  \param raw_seq the packet's wire sequence, \param len the octets it puts on the wire
+ *  \retval true if the octet became a hole, so the caller maps with it
+ *
+ *  The promise is spent either way, since a retransmission of octets already
+ *  delivered would otherwise keep it alive and hand it to a much later packet.
+ *  It cannot be kept when data is stored at or above the octet: that segment was
+ *  placed under the shift as it was then, and moving it would move octets the
+ *  application has read. Then the stream and the endpoint differ and the event
+ *  says so. */
+static bool StreamTcpUrgPendingApply(TcpSession *ssn, uint8_t direction, TcpStream *stream,
+        Packet *p, uint16_t *total, uint32_t raw_seq, uint16_t len)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
+    if (h == NULL || !h->pending)
+        return false;
+    const uint32_t seq = h->pending_seq;
+    h->pending = 0;
+    if (*total == UINT16_MAX) {
+        /* the budget is spent; from here the limit policy alone decides, and it
+         * was reported when it ran out */
+        return false;
+    }
+
+    if (SEQ_GEQ(seq, raw_seq + len)) {
+        h->pending = 1; /* beyond this packet: still to come */
+        return false;
+    }
+    /* The octet either comes with this packet or it never arrives as data; either
+     * way this packet may not be placed until the answer is known, because its
+     * shift counts the octet. */
+    if (StreamTcpUrgStored(ssn, direction, stream, *total, seq)) {
+        SCLogDebug("urgent: cannot promise octet %u, data stored up to %u", seq,
+                stream->segs_right_edge);
+        StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT);
+        return false;
+    }
+    if (StreamTcpUrgHoleSeen(h, seq))
+        return false;
+    if (StreamTcpUrgAtLimit(h, *total, seq)) {
+        StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
+        return false;
+    }
+    if (!StreamTcpUrgHoleAdd(ssn, direction, seq)) {
+        StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT);
+        return false;
+    }
+    (*total)++;
+    return true;
+}
+
+/** \brief a URG segment without data: Linux arms its pointer all the same
+ *
+ *  tcp_urg() runs for every accepted segment, so a bare ACK can name an octet
+ *  still to come, like a pointer aimed beyond a segment's data. */
+static void StreamTcpUrgNoData(TcpSession *ssn, TcpStream *stream, Packet *p)
+{
+    const TCPHdr *tcph = PacketGetTCP(p);
+    /* tcp_sequence() drops a segment ending before rcv_wup, the last ACK sent */
+    if (SEQ_LT(TCP_GET_RAW_SEQ(tcph), stream->last_ack))
+        return;
+    if (stream->os_policy == 0)
+        StreamTcpSetOSPolicy(stream, p);
+    uint32_t ptr_seq = 0;
+    uint16_t idx = 0;
+    bool in_seg = false;
+    if (!StreamTcpUrgPointer(stream, p, tcph, &ptr_seq, &idx, &in_seg))
+        return;
+    const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    StreamTcpUrgFold(ssn, dir, stream);
+    const TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, dir, false);
+    /* same rule as with data: only a later octet replaces a promise */
+    if (h != NULL && h->pending && !SEQ_GT(ptr_seq, h->pending_seq))
+        return;
+    StreamTcpUrgPendingDrop(ssn, dir);
+    const uint16_t total = PKT_IS_TOSERVER(p) ? ssn->urg_offset_ts : ssn->urg_offset_tc;
+    StreamTcpUrgPendingArm(ssn, dir, stream, p, total, ptr_seq);
+}
+
+/** \brief the live holes of a packet range
+ *
+ *  \param seq the packet's raw seq, \param len its payload length
+ *  \param n how many holes the range holds
+ *  \return the first of them, \param n entries ascending, or NULL
+ */
+static const uint32_t *StreamTcpUrgHoleWindow(
+        const TcpUrgHoles *h, uint32_t seq, uint16_t len, uint16_t *n)
+{
+    *n = 0;
+    if (h == NULL || h->holes == 0)
+        return NULL;
+    const uint32_t from = StreamTcpUrgHoleAtOrAfter(h, seq);
+    const uint32_t to = StreamTcpUrgHoleAtOrAfter(h, seq + len);
+    if (to <= from || to - from > len)
+        return NULL;
+    /* callers index the payload with these offsets. The bisect orders holes only
+     * within half the sequence space of the range, so check each one. */
+    for (uint32_t i = from; i < to; i++) {
+        const uint32_t off = h->seq[i] - seq;
+        if (off >= len || (i > from && off <= h->seq[i - 1] - seq))
+            return NULL;
+    }
+    *n = (uint16_t)(to - from);
+    return h->seq + from;
+}
+
+/** \brief does this packet hold an octet back without taking it out of band
+ *
+ *  The gap policy keeps the octet the pointer aims at out of the stream while it
+ *  keeps its sequence number, and out of band data at the limit can be set to do
+ *  the same. The insert and the raw window both need the width of the in band
+ *  data, so one answer serves them.
+ */
+static bool StreamTcpUrgGapHold(const TcpStream *stream, const TcpUrgHoles *h, uint16_t total,
+        const Packet *p, const TCPHdr *tcph)
+{
+    uint16_t idx = 0;
+    if (!StreamTcpUrgHasHole(stream, p, tcph, &idx))
+        return false;
+    if (stream_config.urgent_policy == TCP_STREAM_URGENT_GAP)
+        return true;
+    /* at the limit the limit policy decides. The octet that reached it was
+     * taken out of band and is in the list, so it is a hole and not a hold. */
+    const uint32_t seq = TCP_GET_RAW_SEQ(tcph) + idx;
+    return StreamTcpUrgAtLimit(h, total, seq) &&
+           stream_config.urgent_oob_limit_policy == TCP_STREAM_URGENT_GAP &&
+           !StreamTcpUrgHoleSeen(h, seq);
+}
+
 /**
  *  \brief Insert a TCP packet data into the stream reassembly engine.
  *
@@ -747,6 +1233,10 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
                                 TcpSession *ssn, TcpStream *stream, Packet *p)
 {
     SCEnter();
+
+    /* every attempt starts here, including the ones that fail in the segment
+     * pool before reaching the buffer */
+    StreamingBufferResetLastInsertRegionSizeCapped();
 
     if (ssn->data_first_seen_dir == 0) {
         if (PKT_IS_TOSERVER(p)) {
@@ -775,53 +1265,109 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
     }
 
     const TCPHdr *tcph = PacketGetTCP(p);
-    /* segment sequence number, offset by previously accepted
-     * URG OOB data. */
-    uint32_t seg_seq = TCP_GET_RAW_SEQ(tcph) - (*urg_offset);
-    uint8_t urg_data = 0;
+    const uint32_t raw_seq = TCP_GET_RAW_SEQ(tcph);
+    /* keyed by the direction of the data, same as the totals beside it;
+     * StreamTcpUrgSessionSwapped() keeps both in step across a reversal */
+    const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    StreamTcpUrgFold(ssn, dir, stream);
 
+    uint16_t hole_idx = 0;
+    uint32_t ptr_seq = 0;
+    bool in_seg = false;
     /* if stream_config.urgent_policy == TCP_STREAM_URGENT_DROP, we won't get here */
-    if (tcph->th_flags & TH_URG) {
-        const uint16_t urg_ptr = SCNtohs(tcph->th_urp);
-        if (urg_ptr > 0 && urg_ptr <= p->payload_len &&
-                (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB ||
-                        stream_config.urgent_policy == TCP_STREAM_URGENT_GAP)) {
-            /* track up to 64k out of band URG bytes. Fall back to inline
-             * when that budget is exceeded. */
-            if ((*urg_offset) < UINT16_MAX) {
-                if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB)
-                    (*urg_offset)++;
+    const bool names = StreamTcpUrgPointer(stream, p, tcph, &ptr_seq, &hole_idx, &in_seg);
 
-                if ((*urg_offset) == UINT16_MAX) {
+    uint16_t urg_total = *urg_offset;
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, dir, false);
+    /* A pointer at or before an octet an earlier packet promised is no pointer at
+     * all: tcp_check_urg() ignores it and keeps waiting for the octet it promised.
+     * One naming a later octet replaces the promise before its own octet is looked
+     * for, so the octet it abandons is delivered as data. */
+    const bool ignore = names && h != NULL && h->pending && !SEQ_GT(ptr_seq, h->pending_seq);
+    const bool replaces = names && !ignore;
+    const bool take_aside = replaces && in_seg;
+    if (replaces)
+        StreamTcpUrgPendingDrop(ssn, dir);
+    if (!take_aside) {
+        /* an earlier pointer may name an octet at or below this range. It has to be
+         * settled before the range is placed: the shift this packet lands with
+         * counts the octet taken aside below it. */
+        if (h != NULL && h->pending) {
+            if (StreamTcpUrgPendingApply(
+                        ssn, dir, stream, p, &urg_total, raw_seq, p->payload_len)) {
+                *urg_offset = urg_total;
+                h = StreamTcpUrgStateGet(ssn, dir, false);
+                StatsIncr(tv, ra_ctx->counter_tcp_urgent_oob);
+            }
+        }
+        if (replaces) {
+            /* aimed beyond the data on the wire: take the octet aside when it comes */
+            StreamTcpUrgPendingArm(ssn, dir, stream, p, urg_total, ptr_seq);
+        }
+    }
+
+    /* segment sequence number, in the space the stored segments live in: the wire
+     * sequence minus the urgent octets taken out of band below it. */
+    const uint32_t seg_seq = StreamTcpUrgSeq(h, urg_total, raw_seq);
+
+    /* octets of this range that are out of band already, whatever the pointer in
+     * this packet says: a retransmission covers them as data otherwise */
+    /* an octet the gap policy keeps back is the last one of the range, so it is
+     * out of what the stream sees before the holes are counted. The same answer
+     * the raw window uses, so the two cannot drift apart. */
+    const bool gap_hold = StreamTcpUrgGapHold(stream, h, urg_total, p, tcph);
+    const uint16_t kept = p->payload_len - (gap_hold ? 1 : 0);
+    uint16_t nhole = 0;
+    const uint32_t *hwin = StreamTcpUrgHoleWindow(h, raw_seq, kept, &nhole);
+
+    if (take_aside) {
+        if (stream_config.urgent_policy != TCP_STREAM_URGENT_GAP) {
+            const uint32_t hole_seq = raw_seq + hole_idx;
+            if (StreamTcpUrgHoleSeen(h, hole_seq)) {
+                /* a pointer aimed at data taken aside before names the same
+                 * octet; it is already in nhole */
+            } else if (StreamTcpUrgAtLimit(h, urg_total, hole_seq)) {
+                /* the budget was reported when it ran out, an insert that moves
+                 * too many is reported here; only the limit policy applies */
+                if (urg_total != UINT16_MAX)
                     StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
-                }
-            } else {
-                /* OOB limit DROP is handled here */
                 if (stream_config.urgent_oob_limit_policy == TCP_STREAM_URGENT_DROP) {
                     PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_STREAM_URG);
                     SCReturnInt(0);
                 }
-            }
-            urg_data = 1; /* only treat last 1 byte as out of band. */
-            if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB) {
-                StatsIncr(tv, ra_ctx->counter_tcp_urgent_oob);
-            }
-
-            /* depending on hitting the OOB limit, update urg_data or not */
-            if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB &&
-                    (*urg_offset) == UINT16_MAX &&
-                    stream_config.urgent_oob_limit_policy == TCP_STREAM_URGENT_INLINE) {
-                urg_data = 0;
-            } else {
-                if (urg_ptr == 1 && p->payload_len == 1) {
-                    SCLogDebug("no non-URG data");
-                    SCReturnInt(0);
+            } else if (StreamTcpUrgStored(ssn, dir, stream, urg_total, hole_seq)) {
+                /* the same rule as a promise: nothing may be stored at or above it */
+                StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT);
+            } else if (StreamTcpUrgHoleAdd(ssn, dir, hole_seq)) {
+                /* an octet taken aside consumes a sequence number, so the shift of
+                 * everything behind it changes with it. The start does not move:
+                 * the new hole counts in the total and in the window at once. */
+                urg_total++;
+                *urg_offset = urg_total;
+                h = StreamTcpUrgStateGet(ssn, dir, false);
+                hwin = StreamTcpUrgHoleWindow(h, raw_seq, kept, &nhole);
+                if (urg_total == UINT16_MAX) {
+                    StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
                 }
+            } else {
+                /* no memory for the list, so this octet cannot be taken aside: it
+                 * goes in as data and the event says the stream may differ */
+                StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
             }
+            StatsIncr(tv, ra_ctx->counter_tcp_urgent_oob);
         }
     }
 
-    const uint16_t payload_len = p->payload_len - urg_data;
+    if (nhole > p->payload_len) {
+        /* cannot happen: a hole is inside the range by construction */
+        nhole = p->payload_len;
+    }
+    if (nhole == kept && !gap_hold) {
+        SCLogDebug("no non-URG data");
+        SCReturnInt(0);
+    }
+
+    const uint16_t payload_len = kept - nhole;
 
     /* If we have reached the defined depth for either of the stream, then stop
        reassembling the TCP session */
@@ -868,13 +1414,47 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
                 APPLAYER_PROTO_DETECTION_SKIPPED);
     }
 
-    int r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, p->payload, payload_len);
+    /* What the packet contributes to the stream, in stream sequence space: an
+     * octet taken out of band is on the wire but has no place in the stream, so
+     * the inline paths must neither match against it nor write back to it.
+     * Compacting it out leaves every later octet at its stream position, because
+     * a hole consumes exactly one sequence number. */
+    PktStreamMap map = {
+        .data = p->payload,
+        .seq = seg->seq,
+        .len = payload_len,
+        .holes = hwin,
+        .hole_base = raw_seq,
+        .nhole = nhole,
+    };
+    int r;
+    if (nhole > 0 || gap_hold) {
+        uint8_t buf[p->payload_len];
+        uint16_t out = 0, from = 0;
+        for (uint16_t i = 0; i < nhole; i++) {
+            const uint16_t off = (uint16_t)(hwin[i] - raw_seq);
+            if (off > from) {
+                memcpy(buf + out, p->payload + from, off - from);
+                out += off - from;
+            }
+            from = off + 1;
+        }
+        if (from < kept) {
+            memcpy(buf + out, p->payload + from, kept - from);
+            out += kept - from;
+        }
+        DEBUG_VALIDATE_BUG_ON(out != map.len);
+        map.data = buf;
+        r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, &map);
+    } else {
+        r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, &map);
+    }
     if (r < 0) {
         if (r == -SC_ENOMEM) {
             ssn->flags |= STREAMTCP_FLAG_LOSSY_BE_LIBERAL;
         }
-        SCLogDebug("StreamTcpReassembleInsertSegment failed");
-        SCReturnInt(-1);
+        SCLogDebug("StreamTcpReassembleInsertSegment failed: %d", r);
+        SCReturnInt(r);
     }
     SCReturnInt(0);
 }
@@ -1644,11 +2224,30 @@ static int StreamReassembleRawInline(TcpSession *ssn, const Packet *p,
     }
 
     const TCPHdr *tcph = PacketGetTCP(p);
-    /* use packet SEQ, but account for TFO needing a + 1 */
+    /* the segments this is matched against live in stream sequence space, so
+     * the packet has to join them there: subtract the urgent octets below it,
+     * but TFO needs a + 1. An urgent octet this packet holds out of band itself
+     * is not below it, so it does not shift its own window. */
     const uint32_t tfo_add = (TCP_HAS_TFO(p));
-    const uint32_t pkt_seq = TCP_GET_RAW_SEQ(tcph) + tfo_add;
+    const uint16_t urg_total = PKT_IS_TOSERVER(p) ? ssn->urg_offset_ts : ssn->urg_offset_tc;
+    /* keyed by the direction of the data, same as the totals beside it;
+     * StreamTcpUrgSessionSwapped() keeps both in step across a reversal */
+    const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    StreamTcpUrgFold(ssn, dir, stream);
+    /* fold can free the array, so look the state up after it */
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, dir, false);
+    /* the window has to sit where the insert put the data: the same rule answers
+     * both, and a hole this packet names counts in the total and in the live list
+     * alike, so it never shifts its own start. The octets taken aside are on the
+     * wire but not in the stream, so the window is as wide as the in band data. */
+    const bool gap_hold = StreamTcpUrgGapHold(stream, h, urg_total, p, tcph);
+    const uint16_t kept = p->payload_len - (gap_hold ? 1 : 0);
+    uint16_t nhole = 0;
+    (void)StreamTcpUrgHoleWindow(h, TCP_GET_RAW_SEQ(tcph), kept, &nhole);
+    const uint32_t pkt_seq = StreamTcpUrgSeq(h, urg_total, TCP_GET_RAW_SEQ(tcph)) + tfo_add;
+    const uint32_t inband = kept - nhole;
     uint64_t packet_leftedge_abs = STREAM_BASE_OFFSET(stream) + (pkt_seq - stream->base_seq);
-    uint64_t packet_rightedge_abs = packet_leftedge_abs + p->payload_len;
+    uint64_t packet_rightedge_abs = packet_leftedge_abs + inband;
     SCLogDebug("packet_leftedge_abs %"PRIu64", rightedge %"PRIu64,
             packet_leftedge_abs, packet_rightedge_abs);
 
@@ -1666,7 +2265,7 @@ static int StreamReassembleRawInline(TcpSession *ssn, const Packet *p,
     } else {
         SCLogDebug("finding our SBB from offset %"PRIu64, packet_leftedge_abs);
         /* find our block */
-        StreamingBufferBlock key = { .offset = packet_leftedge_abs, .len = p->payload_len };
+        StreamingBufferBlock key = { .offset = packet_leftedge_abs, .len = inband };
         StreamingBufferBlock *sbb = SBB_RB_FIND_INCLUSIVE(&stream->sb.sbb_tree, &key);
         if (sbb) {
             SCLogDebug("found %p offset %"PRIu64" len %u", sbb, sbb->offset, sbb->len);
@@ -1842,15 +2441,24 @@ static int StreamReassembleRawDo(const TcpSession *ssn, const TcpStream *stream,
             }
 
             SCLogDebug("re %" PRIu64 ", raw_progress %" PRIu64, re, progress);
-            SCLogDebug("raw_progress + mydata_len %" PRIu64 ", re %" PRIu64, progress + mydata_len,
-                    re);
+            SCLogDebug("mydata_offset + mydata_len %" PRIu64 ", re %" PRIu64,
+                    mydata_offset + mydata_len, re);
 
-            /* see if the buffer contains unack'd data as well */
-            if (progress + mydata_len > re) {
+            /* beyond the ack'd right edge: the uncaptured part can't fill
+             * anymore, so skip to re instead of stalling (blocks ascend). */
+            if (mydata_offset >= re) {
+                SCLogDebug("block offset %" PRIu64 ">= re %" PRIu64, mydata_offset, re);
+                progress = re;
+                break;
+            }
+
+            /* see if the buffer contains unack'd data as well. the length is
+             * relative to the block's own start offset, not to progress. */
+            if (mydata_offset + mydata_len > re) {
 #ifdef DEBUG_VALIDATION
                 uint32_t check = mydata_len;
 #endif
-                mydata_len = (uint32_t)(re - progress);
+                mydata_len = (uint32_t)(re - mydata_offset);
                 DEBUG_VALIDATE_BUG_ON(check < mydata_len);
                 SCLogDebug("data len adjusted to %u to make sure only ACK'd "
                         "data is considered", mydata_len);
@@ -1870,14 +2478,16 @@ static int StreamReassembleRawDo(const TcpSession *ssn, const TcpStream *stream,
                     progress, mydata_len, progress_in + mydata_len);
 
             progress += mydata_len;
-            SCLogDebug("raw progress now %"PRIu64, progress);
+            SCLogDebug("raw progress now %" PRIu64, progress);
 
-        /* data is beyond the progress we'd like, and before last ack. Gap. */
+            /* data is beyond the progress we'd like, and before last ack. Gap. */
         } else if (mydata_offset > progress && mydata_offset < re) {
-            SCLogDebug("GAP: data is missing from %"PRIu64" (%u bytes), setting to first data we have: %"PRIu64, progress, (uint32_t)(mydata_offset - progress), mydata_offset);
+            SCLogDebug("GAP: data is missing from %" PRIu64
+                       " (%u bytes), skipping to end of block: %" PRIu64,
+                    progress, (uint32_t)(mydata_offset - progress), mydata_offset + mydata_len);
             SCLogDebug("re %" PRIu64, re);
-            progress = mydata_offset;
-            SCLogDebug("raw progress now %"PRIu64, progress);
+            progress = mydata_offset + mydata_len;
+            SCLogDebug("raw progress now %" PRIu64, progress);
 
             /* data is beyond the progress we'd like, and also beyond the last ack:
              * there is a gap and we can't expect it to get filled anymore. */
@@ -2071,13 +2681,19 @@ int StreamTcpReassembleHandleSegment(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
             (tcph->th_flags & TH_RST) == 0) {
         SCLogDebug("calling StreamTcpReassembleHandleSegmentHandleData");
 
-        if (StreamTcpReassembleHandleSegmentHandleData(tv, ra_ctx, ssn, stream, p) != 0) {
+        const int insert_res =
+                StreamTcpReassembleHandleSegmentHandleData(tv, ra_ctx, ssn, stream, p);
+        if (insert_res != 0) {
             SCLogDebug("StreamTcpReassembleHandleSegmentHandleData error");
-            /* failure can only be because of memcap hit, so see if this should lead to a drop */
-            ExceptionPolicyApply(
-                    p, stream_config.reassembly_memcap_policy, PKT_DROP_REASON_STREAM_REASSEMBLY);
-            StreamTcpReassembleExceptionPolicyStatsIncr(
-                    tv, ra_ctx, stream_config.reassembly_memcap_policy);
+            /* the region limit applies the reassembly memcap policy in
+             * StreamTcpRegionSizePolicy(); everything else here is a memcap hit
+             * (the segment pool and the buffer realloc report SC_ELIMIT) */
+            if (!StreamingBufferLastInsertRegionSizeCapped()) {
+                ExceptionPolicyApply(p, stream_config.reassembly_memcap_policy,
+                        PKT_DROP_REASON_STREAM_REASSEMBLY);
+                StreamTcpReassembleExceptionPolicyStatsIncr(
+                        tv, ra_ctx, stream_config.reassembly_memcap_policy);
+            }
             SCReturnInt(-1);
         }
 
@@ -2088,6 +2704,10 @@ int StreamTcpReassembleHandleSegment(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
                    " p->payload_len %u, STREAMTCP_STREAM_FLAG_NOREASSEMBLY %s",
                 ssn, stream, p->payload_len,
                 (stream->flags & STREAMTCP_STREAM_FLAG_NOREASSEMBLY) ? "true" : "false");
+        if (p->payload_len == 0 && (tcph->th_flags & (TH_URG | TH_SYN | TH_RST)) == TH_URG &&
+                !(stream->flags & STREAMTCP_STREAM_FLAG_NOREASSEMBLY)) {
+            StreamTcpUrgNoData(ssn, stream, p);
+        }
     }
 
     /* if the STREAMTCP_STREAM_FLAG_DEPTH_REACHED is set, but not the
@@ -3189,6 +3809,75 @@ static int StreamTcpReassembleTest44(void)
     PASS;
 }
 
+/** \test Test that one TcpSegmentPoolAlloc(), TcpSegmentPoolInit(),
+ *        TcpSegmentPoolCleanup() cycle leaves tcp.reassembly_memuse unchanged
+ *        when TCP session dumping is enabled, so the pcap hdr storage is
+ *        counted once and subtracted once. */
+static int StreamTcpReassembleTestMemusePcapHdrStorage(void)
+{
+    StreamTcpInitConfig(true);
+
+    const int dump_enabled = g_tcp_session_dump_enabled;
+    g_tcp_session_dump_enabled = 1;
+
+    const uint64_t memuse = StreamTcpReassembleMemuseGlobalCounter();
+
+    /* what PoolGet() does when it has to create a new element */
+    TcpSegment *seg = TcpSegmentPoolAlloc();
+    FAIL_IF_NULL(seg);
+    FAIL_IF_NOT(TcpSegmentPoolInit(seg, NULL) == 1);
+    FAIL_IF_NULL(seg->pcap_hdr_storage);
+
+    /* and what PoolReturn() does when it cannot hand the element back */
+    TcpSegmentPoolCleanup(seg);
+    SCFree(seg);
+
+    FAIL_IF_NOT(StreamTcpReassembleMemuseGlobalCounter() == memuse);
+
+    g_tcp_session_dump_enabled = dump_enabled;
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Test that a failed memcap check in TcpSegmentPoolInit() frees the
+ *        pcap hdr storage that TcpSegmentPoolAlloc() allocated. The pool
+ *        frees the segment without calling TcpSegmentPoolCleanup() when
+ *        Init() fails. */
+static int StreamTcpReassembleTestPcapHdrStorageInitFail(void)
+{
+    StreamTcpInitConfig(true);
+
+    const int dump_enabled = g_tcp_session_dump_enabled;
+    g_tcp_session_dump_enabled = 1;
+
+    const uint64_t memuse = StreamTcpReassembleMemuseGlobalCounter();
+    const uint64_t memcap = SC_ATOMIC_GET(stream_config.reassembly_memcap);
+
+    TcpSegment *seg = TcpSegmentPoolAlloc();
+    const bool alloc_ok = seg != NULL && seg->pcap_hdr_storage != NULL;
+    int init_ret = -1;
+    bool storage_freed = false;
+    /* leave no room for the segment so the Init() memcap check fails */
+    if (alloc_ok && StreamTcpReassembleSetMemcap(memuse + 1) == 1) {
+        init_ret = TcpSegmentPoolInit(seg, NULL);
+        storage_freed = seg->pcap_hdr_storage == NULL;
+    }
+    SCFree(seg);
+    const uint64_t memuse_after = StreamTcpReassembleMemuseGlobalCounter();
+
+    /* restore the globals before checking, so a failure here does not
+     * leave a tiny memcap and dumping enabled for later tests */
+    SC_ATOMIC_SET(stream_config.reassembly_memcap, memcap);
+    g_tcp_session_dump_enabled = dump_enabled;
+    StreamTcpFreeConfig(true);
+
+    FAIL_IF_NOT(alloc_ok);
+    FAIL_IF_NOT(init_ret == 0);
+    FAIL_IF_NOT(storage_freed);
+    FAIL_IF_NOT(memuse_after == memuse);
+    PASS;
+}
+
 /**
  *  \test   Test to make sure that reassembly_depth is enforced.
  *
@@ -3349,7 +4038,220 @@ static int StreamTcpReassembleTest47 (void)
     PASS;
 }
 
+typedef struct {
+    uint32_t calls;
+    uint64_t offset;
+    uint32_t len;
+} StreamRawGapTestData;
+
+static int StreamRawGapTestCb(
+        void *cb_data, const uint8_t *input, const uint32_t input_len, const uint64_t offset)
+{
+    StreamRawGapTestData *d = (StreamRawGapTestData *)cb_data;
+    if (d->calls == 0) {
+        d->offset = offset;
+        d->len = input_len;
+    }
+    d->calls++;
+    return 0;
+}
+
+/**
+ *  \test   Raw inspection must not pass unack'd data to detection, and must not
+ *          stall its progress on a block that starts beyond the last ACK.
+ */
+static int StreamTcpReassembleTest50(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    ThreadVars tv;
+    TcpSession ssn;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.client, 1);
+    TcpStream *stream = &ssn.client;
+
+    /* 4 captured bytes at offset 0, then a capture gap, then a far block */
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, stream, 2, (uint8_t *)"ABCD", 4) < 0);
+    uint8_t far_block[3000];
+    memset(far_block, 'X', sizeof(far_block));
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, stream, 106, far_block, sizeof(far_block)) <
+            0);
+
+    /* the 4 captured bytes and 46 never captured bytes are ack'd: re=50 */
+    stream->last_ack = stream->base_seq + 50;
+
+    StreamRawGapTestData cb = { 0 };
+    uint64_t progress_out = 0;
+    FAIL_IF(StreamReassembleRawDo(
+                    &ssn, stream, StreamRawGapTestCb, &cb, 0, 50, &progress_out, false) != 0);
+    FAIL_IF(cb.calls != 1);
+    FAIL_IF(cb.offset != 0 || cb.len != 4);
+    FAIL_IF(progress_out != 50);
+
+    /* once the right edge moves past it the block is inspected normally */
+    stream->last_ack = stream->base_seq + 3104;
+    cb = (StreamRawGapTestData){ 0 };
+    progress_out = 0;
+    FAIL_IF(StreamReassembleRawDo(
+                    &ssn, stream, StreamRawGapTestCb, &cb, 50, 3104, &progress_out, false) != 0);
+    FAIL_IF(cb.calls != 1);
+    FAIL_IF(cb.offset != 104 || cb.len != 3000);
+    FAIL_IF(progress_out != 3104);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+typedef struct {
+    uint32_t calls;
+    uint64_t offset[4];
+    uint32_t len[4];
+} StreamRawGapTestCalls;
+
+static int StreamRawGapTestCallsCb(
+        void *cb_data, const uint8_t *input, const uint32_t input_len, const uint64_t offset)
+{
+    StreamRawGapTestCalls *d = (StreamRawGapTestCalls *)cb_data;
+    if (d->calls < 4) {
+        d->offset[d->calls] = offset;
+        d->len[d->calls] = input_len;
+    }
+    d->calls++;
+    return 0;
+}
+
+/**
+ *  \test  Raw inspection of a block that starts after a gap and straddles the
+ *         last ACK must stop at the ACK, measured from the block's own start.
+ */
+static int StreamTcpReassembleTest51(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    ThreadVars tv;
+    TcpSession ssn;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.client, 1);
+    TcpStream *stream = &ssn.client;
+
+    /* 4 captured bytes at offset 0, a gap of 100 bytes, a block at 104 */
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, stream, 2, (uint8_t *)"ABCD", 4) < 0);
+    uint8_t far_block[3000];
+    memset(far_block, 'X', sizeof(far_block));
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, stream, 106, far_block, sizeof(far_block)) <
+            0);
+
+    /* ack'd up to 1104: the first 1000 bytes of the block */
+    stream->last_ack = stream->base_seq + 1104;
+
+    StreamRawGapTestCalls cb = { 0 };
+    uint64_t progress_out = 0;
+    FAIL_IF(StreamReassembleRawDo(&ssn, stream, StreamRawGapTestCallsCb, &cb, 0, 1104,
+                    &progress_out, false) != 0);
+    FAIL_IF(cb.calls != 2);
+    FAIL_IF(cb.offset[0] != 0 || cb.len[0] != 4);
+    FAIL_IF(cb.offset[1] != 104);
+    FAIL_IF(cb.len[1] != 1000);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 /** \test 3 in order segments in inline reassembly */
+static void *StreamTcpReassembleUTFailCalloc(size_t n, size_t size)
+{
+    (void)n;
+    (void)size;
+    sc_errno = SC_ENOMEM;
+    return NULL;
+}
+
+static void *StreamTcpReassembleUTFailRealloc(void *ptr, size_t orig_size, size_t size)
+{
+    (void)ptr;
+    (void)orig_size;
+    (void)size;
+    sc_errno = SC_ENOMEM;
+    return NULL;
+}
+
+/** \test a buffer allocation failure is reported as ENOMEM and makes the stream lossy */
+static int StreamTcpReassembleTest48(void)
+{
+    TcpSession ssn;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF(unlikely(p == NULL));
+    Flow f;
+    TCPHdr tcph;
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    ssn.client.os_policy = OS_POLICY_BSD;
+    uint8_t packet[1460] = "";
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+
+    memset(&f, 0, sizeof(Flow));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(ThreadVars));
+    FLOW_INITIALIZE(&f);
+    f.protoctx = &ssn;
+    f.proto = IPPROTO_TCP;
+    p->src.family = AF_INET;
+    p->dst.family = AF_INET;
+    p->proto = IPPROTO_TCP;
+    p->flow = &f;
+    tcph.th_win = 5480;
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = packet;
+    tcph.th_seq = htonl(10);
+    tcph.th_ack = htonl(31);
+    p->payload_len = 10;
+
+    /* a real allocation failure: the insert reports ENOMEM through
+     * StreamTcpReassembleHandleSegmentHandleData() and the stream is marked
+     * lossy */
+    void *(*saved_calloc)(size_t, size_t) = stream_config.sbcnf.Calloc;
+    void *(*saved_realloc)(void *, size_t, size_t) = stream_config.sbcnf.Realloc;
+    stream_config.sbcnf.Calloc = StreamTcpReassembleUTFailCalloc;
+    stream_config.sbcnf.Realloc = StreamTcpReassembleUTFailRealloc;
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, &ssn.client, p) != -1);
+    FAIL_IF_NOT(ssn.flags & STREAMTCP_FLAG_LOSSY_BE_LIBERAL);
+    /* the outer path applies the reassembly memcap policy for the same
+     * non-region failure */
+    FAIL_IF(StreamTcpReassembleHandleSegment(&tv, ra_ctx, &ssn, &ssn.client, p) != -1);
+    stream_config.sbcnf.Calloc = saved_calloc;
+    stream_config.sbcnf.Realloc = saved_realloc;
+
+    FLOW_DESTROY(&f);
+    PacketFree(p);
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/* Both sides of the cap: 0 is refused, and so is anything above it. */
+static int StreamTcpReassembleTest49(void)
+{
+    const uint16_t cap = STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP;
+
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(0) != cap);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(1) != 1);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(8) != 8);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(cap) != cap);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap((uint16_t)(cap + 1)) != cap);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(UINT16_MAX) != cap);
+    PASS;
+}
+
 static int StreamTcpReassembleInlineTest01(void)
 {
     int ret = 0;
@@ -3931,12 +4833,23 @@ void StreamTcpReassembleRegisterTests(void)
                    StreamTcpReassembleTest40);
     UtRegisterTest("StreamTcpReassembleTest44 -- Memcap Test",
                    StreamTcpReassembleTest44);
+    UtRegisterTest("StreamTcpReassembleTestMemusePcapHdrStorage -- pcap hdr storage memuse",
+            StreamTcpReassembleTestMemusePcapHdrStorage);
+    UtRegisterTest("StreamTcpReassembleTestPcapHdrStorageInitFail -- pcap hdr storage init fail",
+            StreamTcpReassembleTestPcapHdrStorageInitFail);
     UtRegisterTest("StreamTcpReassembleTest45 -- Depth Test",
                    StreamTcpReassembleTest45);
     UtRegisterTest("StreamTcpReassembleTest46 -- Depth Test",
                    StreamTcpReassembleTest46);
     UtRegisterTest("StreamTcpReassembleTest47 -- TCP Sequence Wraparound Test",
                    StreamTcpReassembleTest47);
+    UtRegisterTest(
+            "StreamTcpReassembleTest48 -- insert ENOMEM marks lossy", StreamTcpReassembleTest48);
+    UtRegisterTest("StreamTcpReassembleTest49 -- cap clamps 0 and >cap", StreamTcpReassembleTest49);
+    UtRegisterTest("StreamTcpReassembleTest50 -- raw reassembly gap beyond last ACK",
+            StreamTcpReassembleTest50);
+    UtRegisterTest("StreamTcpReassembleTest51 -- raw reassembly block straddling last ACK",
+            StreamTcpReassembleTest51);
 
     UtRegisterTest("StreamTcpReassembleInlineTest01 -- inline RAW ra",
                    StreamTcpReassembleInlineTest01);
@@ -3964,6 +4877,7 @@ void StreamTcpReassembleRegisterTests(void)
     StreamTcpInlineRegisterTests();
     StreamTcpUtilRegisterTests();
     StreamTcpListRegisterTests();
+    StreamTcpReassembleUrgentRegisterTests();
     StreamTcpReassembleRawRegisterTests();
 #endif /* UNITTESTS */
 }

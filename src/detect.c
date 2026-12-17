@@ -791,8 +791,9 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
         } else if (have_fw_rules) {
             /* fw mode, we skip anything after the fw rules if:
              * - flow pass is set
-             * - packet pass (e.g. exception policy) */
-            if (p->flags & PKT_NOPACKET_INSPECTION ||
+             * - packet pass (e.g. exception policy)
+             * - a fw rule bypassed the flow */
+            if (p->flags & (PKT_NOPACKET_INSPECTION | PKT_FW_BYPASSED) ||
                     (pflow != NULL && pflow->flags & (FLOW_ACTION_PASS))) {
                 SCLogDebug("skipping firewall rule %u", s->id);
                 break_out_of_packet_filter = true;
@@ -1301,6 +1302,34 @@ void *DetectGetInnerTx(void *tx_ptr, AppProto alproto, AppProto engine_alproto, 
 }
 
 /** \internal
+ *  \brief mirror this direction's inspect_flags into the other direction's
+ *         stored entry
+ *
+ *  For a '=>' rule, OR this direction's inspect_flags into the other
+ *  direction's stored entry for the same sig, walking the other direction's
+ *  whole stored list, so the stored flags are complete when the other half
+ *  runs.
+ */
+static void DetectRunTxBothDirMirror(DetectTransaction *tx, const Signature *s, const int direction,
+        const uint32_t inspect_flags)
+{
+    DetectEngineState *des = ((AppLayerTxData *)tx->tx_data_ptr)->de_state;
+    if (des == NULL) {
+        return;
+    }
+    DetectEngineStateDirection *ds = &des->dir_state[direction ^ 1];
+    SigIntId cnt = 0;
+    for (DeStateStore *st = ds->head; st != NULL && cnt < ds->cnt; st = st->next) {
+        for (int i = 0; i < DE_STATE_CHUNK_SIZE && cnt < ds->cnt; i++, cnt++) {
+            if (st->store[i].sid == s->iid) {
+                st->store[i].flags |= inspect_flags;
+                return;
+            }
+        }
+    }
+}
+
+/** \internal
  *  \brief inspect a rule against a transaction
  *
  *  Inspect a rule. New detection or continued stateful
@@ -1327,6 +1356,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
     uint16_t file_no_match = 0;
     bool mpm_before_progress = false;   // is mpm engine before progress?
     bool mpm_in_progress = false;       // is mpm engine in a buffer we will revisit?
+    bool other_dir_pending = false;     // engine of the other direction left to inspect?
 
     TRACE_SID_TXS(s->id, tx, "starting %s", direction ? "toclient" : "toserver");
 
@@ -1335,6 +1365,10 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
         TRACE_SID_TXS(s->id, tx, "first inspect, run packet matches");
         if (!DetectRunInspectRuleHeader(p, f, s, s->flags, s->proto.flags)) {
             TRACE_SID_TXS(s->id, tx, "DetectRunInspectRuleHeader() no match");
+            return -1;
+        }
+        if (PKT_IS_PSEUDOPKT(p) && (s->mask & SIG_MASK_REQUIRE_REAL_PKT)) {
+            TRACE_SID_TXS(s->id, tx, "skip packet-dependent signature on pseudo packet");
             return -1;
         }
         if (!DetectEnginePktInspectionRun(tv, det_ctx, s, f, p, NULL)) {
@@ -1350,17 +1384,42 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
         TRACE_SID_TXS(s->id, tx, "continue, inspect_flags %x", inspect_flags);
     }
 
+    /* '=>' rule on the toserver pass: once the toclient side of the tx is done
+     * and inspected there is no toclient pass left to close the pair, so the
+     * toclient engines are inspected here, against the completed toclient side */
+    const bool tc_done = (s->flags & SIG_FLAG_TXBOTHDIR) && direction == 0 &&
+                         (tx->tx_data_ptr->flags & APP_LAYER_TX_INSPECTED_TC);
+
     const DetectEngineAppInspectionEngine *engine = s->app_inspect;
     do {
         TRACE_SID_TXS(s->id, tx, "engine %p inspect_flags %x", engine, inspect_flags);
+
+        const bool run_tc_now = tc_done && engine->dir != direction;
         // also if it is not the same direction, but
         // this is a transactional signature, and we are toclient
         if (!(inspect_flags & BIT_U32(engine->id)) &&
-                (direction == engine->dir || ((s->flags & SIG_FLAG_TXBOTHDIR) && direction == 1))) {
+                (direction == engine->dir || ((s->flags & SIG_FLAG_TXBOTHDIR) && direction == 1) ||
+                        run_tc_now)) {
 
-            void *tx_ptr = DetectGetInnerTx(tx->tx_ptr, f->alproto, engine->alproto, flow_flags);
+            uint8_t engine_flags = flow_flags;
+            if (direction != engine->dir) {
+                engine_flags = flow_flags ^ (STREAM_TOCLIENT | STREAM_TOSERVER);
+            }
+            void *tx_ptr = DetectGetInnerTx(tx->tx_ptr, f->alproto, engine->alproto, engine_flags);
             if (tx_ptr == NULL) {
                 if (engine->alproto != ALPROTO_UNKNOWN) {
+                    TRACE_SID_TXS(s->id, tx, "no tx_ptr skip engine");
+                    /* An engine that applies to this flow but has no inner tx
+                     * to inspect must keep the pair open: the other half alone
+                     * is not a match. Mirrors the applicability test of the
+                     * not-run engines below. */
+                    if ((s->flags & SIG_FLAG_TXBOTHDIR) &&
+                            ((f->alproto == ALPROTO_DOH2 || f->alproto == ALPROTO_HTTP2)
+                                            ? (engine->alproto == ALPROTO_DNS ||
+                                                      engine->alproto == ALPROTO_HTTP2)
+                                            : engine->alproto == f->alproto)) {
+                        other_dir_pending = true;
+                    }
                     /* special case: file_data on 'alert tcp' will have engines
                      * in the list that are not for us. */
                     engine = engine->next;
@@ -1372,12 +1431,12 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
 
             /* engines are sorted per progress, except that the one with
              * mpm/prefilter enabled is first */
-            if (tx->tx_progress < engine->progress) {
+            if (!run_tc_now && tx->tx_progress < engine->progress) {
                 SCLogDebug("tx progress %d < engine progress %d",
                         tx->tx_progress, engine->progress);
                 break;
             }
-            if (engine->mpm) {
+            if (engine->mpm && !run_tc_now) {
                 if (tx->tx_progress > engine->progress) {
                     TRACE_SID_TXS(s->id, tx,
                             "engine->mpm: t->tx_progress %u > engine->progress %u, so set "
@@ -1395,10 +1454,6 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                 }
             }
 
-            uint8_t engine_flags = flow_flags;
-            if (direction != engine->dir) {
-                engine_flags = flow_flags ^ (STREAM_TOCLIENT | STREAM_TOSERVER);
-            }
             /* run callback: but bypass stream callback if we can */
             uint8_t match;
             if (unlikely(engine->stream && can->stream_stored)) {
@@ -1422,8 +1477,12 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
             } else {
                 KEYWORD_PROFILING_SET_LIST(det_ctx, engine->sm_list);
                 DEBUG_VALIDATE_BUG_ON(engine->v2.Callback == NULL);
+                /* an engine of the other direction reads the other buffer set,
+                 * so the contents cached for this pass are left alone */
+                det_ctx->inspect.use_xdir = (engine->dir != direction);
                 match = engine->v2.Callback(
                         de_ctx, det_ctx, engine, s, f, engine_flags, alstate, tx_ptr, tx->tx_id);
+                det_ctx->inspect.use_xdir = false;
                 TRACE_SID_TXS(s->id, tx, "engine %p match %d", engine, match);
                 if (engine->stream) {
                     can->stream_stored = true;
@@ -1447,9 +1506,11 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
                 inspect_flags |= BIT_U32(engine->id);
             } else if (match == DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES) {
-                inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
-                inspect_flags |= BIT_U32(engine->id);
+                /* The engine ran over all the files of the transaction without a
+                 * match, but another file may still show up. */
+                inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH | DE_STATE_FLAG_FILE_INSPECT;
                 file_no_match = 1;
+                break;
             }
             /* implied DETECT_ENGINE_INSPECT_SIG_NO_MATCH */
             if (engine->mpm && mpm_before_progress) {
@@ -1459,12 +1520,24 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
             break;
         } else if (!(inspect_flags & BIT_U32(engine->id)) && s->flags & SIG_FLAG_TXBOTHDIR &&
                    direction != engine->dir) {
-            // for transactional rules, the engines on the opposite direction
-            // are ordered by progress on the different side
-            // so we have a two mixed-up lists, and we skip the elements
-            if (direction == 0 && engine->next == NULL) {
-                // do not match yet on request only
-                break;
+            TRACE_SID_TXS(s->id, tx, "handle bidir engine");
+
+            // Engines of the other direction share this progress-ordered list
+            // and are only inspected in their own direction, so a full match
+            // must wait for them. Only engines compatible with this flow
+            // hold the pair open. On 8.0.x a DoH2 flow uses DNS engines for
+            // the inner transaction and HTTP/2 engines for the outer one.
+            // It is still HTTP/2 until the first DNS message is parsed.
+            const bool engine_applies = engine->alproto == ALPROTO_UNKNOWN ||
+                                        ((f->alproto == ALPROTO_DOH2 || f->alproto == ALPROTO_HTTP2)
+                                                        ? (engine->alproto == ALPROTO_DNS ||
+                                                                  engine->alproto == ALPROTO_HTTP2)
+                                                        : engine->alproto == f->alproto);
+            if (engine_applies) {
+                other_dir_pending = true;
+            } else {
+                TRACE_SID_TXS(s->id, tx, "skip pending: wrong-variant engine alproto %s",
+                        AppProtoToString(engine->alproto));
             }
             engine = engine->next;
             continue;
@@ -1476,7 +1549,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
             inspect_flags, total_matches, engine);
 
     bool full_match = false;
-    if (engine == NULL && total_matches) {
+    if (engine == NULL && total_matches && !other_dir_pending) {
         inspect_flags |= DE_STATE_FLAG_FULL_INSPECT;
         TRACE_SID_TXS(s->id, tx, "MATCH");
         full_match = true;
@@ -1484,6 +1557,9 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
 
     if (stored_flags) {
         *stored_flags = inspect_flags;
+        if (s->flags & SIG_FLAG_TXBOTHDIR) {
+            DetectRunTxBothDirMirror(tx, s, direction, inspect_flags);
+        }
         TRACE_SID_TXS(s->id, tx, "continue inspect flags %08x", inspect_flags);
     } else {
         // store... or? If tx is done we might not want to come back to this tx
@@ -1514,7 +1590,8 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                 DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s,
                         inspect_flags, flow_flags, file_no_match);
             }
-        } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) == 0 && mpm_in_progress) {
+        } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) == 0 && mpm_in_progress &&
+                   !(other_dir_pending && total_matches)) {
             TRACE_SID_TXS(s->id, tx, "no need to store no-match sig, "
                     "mpm will revisit it");
             return -1; /* no match */
@@ -2365,7 +2442,9 @@ static void DetectRunTx(ThreadVars *tv,
             SCLogDebug("%p/%"PRIu64" no transaction to inspect",
                     tx.tx_ptr, tx_id_min);
             last_tx_skipped = !ires.has_next;
-            tx_id_min++; // next (if any) run look for +1
+            /* HTP and the generic Rust iterator leave their cursor where they
+             * returned, so a one step floor returns it once per id below it */
+            tx_id_min = ires.tx_id + 1;
             goto next;
         }
         tx.is_last = !ires.has_next;
@@ -2519,6 +2598,11 @@ static void DetectRunTx(ThreadVars *tv,
             SCLogDebug("%" PRIu64 ": sid:%u: %s tx %u/%u/%u sig %u", p->pcap_cnt, s->id,
                     flow_flags & STREAM_TOSERVER ? "toserver" : "toclient", tx.tx_progress,
                     tx.detect_progress, tx.detect_progress_orig, s->app_progress_hook);
+
+            /* a fw rule bypassed the flow: threat detection must not run */
+            if ((p->flags & PKT_FW_BYPASSED) && (s->flags & SIG_FLAG_FIREWALL) == 0) {
+                continue;
+            }
 
             if (have_fw_rules) {
                 const enum DetectTxFirewallFlowControl fw_r =
@@ -2881,8 +2965,10 @@ static void DetectFlow(ThreadVars *tv,
         SCReturn;
     }
 
-    /* in firewall mode, we still need to run the fw rulesets even for exception policy pass */
-    bool skip = (p->flags & PKT_NOPACKET_INSPECTION || f->flags & (FLOW_ACTION_PASS));
+    /* in firewall mode, we still need to run the fw rulesets even for exception policy pass.
+     * A fw bypass from an earlier hook (pre_stream) is terminating. */
+    bool skip = (p->flags & (PKT_NOPACKET_INSPECTION | PKT_FW_BYPASSED) ||
+                 f->flags & (FLOW_ACTION_PASS));
     if (EngineModeIsFirewall() && (f->flags & FLOW_ACTION_ACCEPT) == 0) {
         skip = false;
     }

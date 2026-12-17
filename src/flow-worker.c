@@ -50,6 +50,7 @@
 #include "util-time.h"
 #include "tmqh-packetpool.h"
 
+#include "flow-callbacks.h"
 #include "flow-util.h"
 #include "flow-manager.h"
 #include "flow-timeout.h"
@@ -185,6 +186,7 @@ static void CheckWorkQueue(ThreadVars *tv, FlowWorkerThreadData *fw, FlowTimeout
         }
         StatsDecr(tv, fw->dtv->counter_flow_active);
 
+        SCFlowRunFinishCallbacks(tv, f);
         FlowClearMemory (f, f->protomap);
         FLOWLOCK_UNLOCK(f);
 
@@ -688,8 +690,11 @@ pre_flow_drop:
             FramesPrune(p->flow, p);
         }
 
-        if ((PKT_IS_PSEUDOPKT(p)) ||
-                (p->flow->flags & (FLOW_TS_APP_UPDATED | FLOW_TC_APP_UPDATED))) {
+        /* Detect skips the tx walk for ICMP errors (p->proto != flow proto),
+         * so they must not run the tx/file cleanup either */
+        if (p->proto == p->flow->proto &&
+                ((PKT_IS_PSEUDOPKT(p)) ||
+                        (p->flow->flags & (FLOW_TS_APP_UPDATED | FLOW_TC_APP_UPDATED)))) {
             if ((p->flags & PKT_STREAM_EST) || p->proto != IPPROTO_TCP) {
                 if (PKT_IS_TOSERVER(p)) {
                     if (PKT_IS_PSEUDOPKT(p) || (p->flow->flags & (FLOW_TS_APP_UPDATED))) {

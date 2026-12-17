@@ -18,6 +18,8 @@ properties than the default "threat detection" rulesets:
 Concepts
 ========
 
+.. _firewall-vs-td:
+
 Firewall vs Threat Detection (TD)
 ---------------------------------
 
@@ -25,18 +27,23 @@ The interaction between firewall and TD is concepualized as if they are 2 sepera
 instances, where the firewall instance runs first, and it passes along to the TD
 instance what is accepted by the firewall.
 
-This is reflected in the stats, where a packet accepted by the firewall is counted
-as ``firewall.accepted``. If it was also allowed by TD, it will additionally be
-counted as ``ips.accepted``. If it was dropped by firewall, only ``firewall.blocked``
-will be incremented. No ``ips.*`` counter will be updated as conceptually the TD
-instance won't have seen the packet.
+This is reflected in the :ref:`stats<firewall mode stats>`, where a packet
+accepted by the firewall is counted as ``firewall.accepted``. If it was also
+allowed by TD, it will additionally be counted as ``ips.accepted``. If it was
+dropped by firewall, only ``firewall.blocked`` will be incremented. No
+``ips.*`` counter will be updated as conceptually the TD instance won't have
+seen the packet.
+
+.. note:: If a firewall rule uses the :ref:`bypass keyword<bypass-keyword>`, an
+   accepted packet will not be passed along to the TD step of the pipeline.
 
 Tables
 ------
 
 A ``table`` is a collection of rules with different properties. These tables are built-in.
 No custom tables can be created. Tables are available within the scope of packet layer
-and application layer (if available). Each rule can define its own :ref:`action scope<ips_action_scopes>`.
+and application layer (if available). Each rule can define its own
+:ref:`action scope<ips_action_scopes>`.
 
 Packet layer tables
 ~~~~~~~~~~~~~~~~~~~
@@ -184,6 +191,10 @@ In the firewall case it will be::
 
 All available applayer hooks are available via commandline option ``--list-app-layer-hooks``.
 
+.. note::
+
+  Rules using app-layer hooks cannot use packet keywords such as ``dsize``
+
 general
 ^^^^^^^
 
@@ -292,7 +303,9 @@ In ``app:*:*`` the per application layer states are all evaluated at least once.
 these states an ``accept:hook`` is required to progress to the next state. When all available states
 have been accepted, the pipeline moves to the final table ``app:td`` (application layer threat
 detection). A ``drop`` in the ``app:filter`` table is immediate, however and ``accept`` is
-conditional on the verdict of the ``app:td`` table.
+conditional on the verdict of the ``app:td`` table. With several transactions in one packet
+(e.g. pipelined requests), a ``drop`` for any of them drops the packet, even if another one was
+accepted.
 
 The default ``drop`` in one of the ``app:*:*`` tables is a ``drop:flow``. This means that the
 current packet as well as all future packets from that flow are dropped.

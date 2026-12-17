@@ -48,11 +48,12 @@ enum {
     IPV4_WITH_ICMPV6,      /**< IPv4 packet with ICMPv6 header */
 
     /* ICMP EVENTS */
-    ICMPV4_PKT_TOO_SMALL,    /**< icmpv4 packet smaller than minimum size */
-    ICMPV4_UNKNOWN_TYPE,     /**< icmpv4 unknown type */
-    ICMPV4_UNKNOWN_CODE,     /**< icmpv4 unknown code */
-    ICMPV4_IPV4_TRUNC_PKT,   /**< truncated icmpv4 packet */
-    ICMPV4_IPV4_UNKNOWN_VER, /**< unknown version in icmpv4 packet*/
+    ICMPV4_PKT_TOO_SMALL,          /**< icmpv4 packet smaller than minimum size */
+    ICMPV4_UNKNOWN_TYPE,           /**< icmpv4 unknown type */
+    ICMPV4_UNKNOWN_CODE,           /**< icmpv4 unknown code */
+    ICMPV4_IPV4_TRUNC_PKT,         /**< truncated icmpv4 packet */
+    ICMPV4_IPV4_UNKNOWN_VER,       /**< unknown version in icmpv4 packet*/
+    ICMPV4_IPV4_EMB_ADDR_MISMATCH, /**< icmpv4 error not sent to its embedded source */
 
     /* ICMPv6 EVENTS */
     ICMPV6_UNKNOWN_TYPE,                /**< icmpv6 unknown type */
@@ -303,8 +304,10 @@ enum {
     STREAM_REASSEMBLY_DEPTH_REACHED,
     STREAM_REASSEMBLY_INSERT_MEMCAP,
     STREAM_REASSEMBLY_INSERT_LIMIT,
+    STREAM_REASSEMBLY_REGION_LIMIT,
     STREAM_REASSEMBLY_INSERT_INVALID,
     STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED,
+    STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT,
 
     /* ARP EVENTS */
     ARP_PKT_TOO_SMALL,         /**< arp packet smaller than minimum size */

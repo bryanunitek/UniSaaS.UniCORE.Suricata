@@ -22,7 +22,7 @@ crate-type = ["staticlib", "rlib", "cdylib"]
 
 [dependencies]
 base64 = "0.22.1"
-bstr = "1.12.0"
+bstr = { version = "1.12.0", default-features = false, features = ["std"] }
 libc = "0.2"
 nom = "7.1.3"
 lzma-rs = { version = "0.2.0", features = ["stream"] }
@@ -33,6 +33,3 @@ time = "~0.3.41"
 
 [dev-dependencies]
 rstest = "0.17.0"
-
-[build-dependencies]
-cdylib-link-lines = "0.1.5"

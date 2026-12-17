@@ -17,7 +17,6 @@ this means passing the same ``--prefix``, ``--sysconfdir``,
         --localstatedir                          /var
         --datarootdir                            /usr/share
 
-
 Configuration Updates
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -33,6 +32,117 @@ migrating from an older version and keeping the config. We encourage you to
 also check all the new features that have been added but are not covered by
 this guide. Those features are either not enabled by default or require
 dedicated new configuration.
+
+Upgrading to 8.0.9
+------------------
+
+Major Changes
+~~~~~~~~~~~~~
+
+- New ``stream.reassembly.max-region-size`` (default 4 MiB, ``0`` disables): data stored more
+  than 4 MiB past a missing segment is not reassembled, and IPS drops the flow by default.
+  It affects only streams reassembled that deep: a ``depth`` above 4 MiB, or protocols with
+  an unlimited depth such as SMB and POP3. See :ref:`max-region-size <stream-reassembly-region-limit>`.
+
+- ``stream.reassembly.max-regions`` is capped at 256: ``0`` (unlimited) and larger values
+  are clamped to 256 with a startup warning.
+
+Keyword Changes
+~~~~~~~~~~~~~~~
+
+- Thresholding is restricted in firewall mode. The ``threshold`` and
+  ``detection_filter`` keywords are rejected in firewall rules, and
+  ``threshold.config`` entries (``threshold``, ``event_filter``, ``suppress``,
+  ``rate_filter``) may no longer name a firewall rule's signature id. Wildcard
+  ``threshold.config`` entries skip firewall rules. Threat Detection rules are
+  unaffected.
+
+- ``replace`` is no longer accepted in firewall mode: firewall rules and threat
+  detection rules using it fail to load. See
+  :doc:`firewall/firewall-unsupported-keywords`.
+
+- ``bypass`` is no longer accepted in threat detection rules in firewall mode.
+  In firewall rules it is only accepted with ``accept:flow``; rules using other
+  actions or scopes, which used to load, now fail to load.
+  See :ref:`bypass-keyword`.
+
+- ``flowint`` addition and subtraction no longer wrap around; results
+  are capped at 4294967295 and floored at 0. See :ref:`flowint`.
+
+- Packet keywords such as ``dsize`` are no longer accepted in app-hook rules.
+
+Other Changes
+~~~~~~~~~~~~~
+
+- Lua scripts used by the ``lua`` and ``luaxform`` rule keywords must now
+  be Lua source. Precompiled Lua bytecode (``luac`` output) is now rejected.
+- A dataset with no memcap set now uses a memcap of 32 MiB, or the memory
+  in use after loading its file if that is larger, instead of no limit.
+  Once the memcap is reached, existing entries are removed to make room for
+  new values. See :ref:`the dataset memcap note <datasets_default_memcap>`.
+
+- ``dnp3`` now recovers from TCP gaps. A gap no longer ends DNP3 parsing
+  for the rest of the flow: the partial frame is dropped, open transactions
+  in that direction are closed, and the parser resynchronizes on the next
+  link-layer start bytes.
+- LDAP messages whose operation or top-level search filter uses an
+  indefinite-length encoding are now rejected, and LDAP parsing stops
+  for the rest of the flow.
+- ``ldap`` now skips messages whose declared content exceeds
+  ``max-message-size`` (1048576 bytes by default, ``0`` disables the
+  limit) and raises ``ldap.message_too_large``, so such messages are not
+  parsed, logged or inspected. See :ref:`suricata-yaml-configure-ldap`.
+- With AF_PACKET ``bypass`` enabled, Suricata now checks the flow tables
+  in the eBPF or XDP filter file at startup and exits if it can't use
+  them, for example when ``use-percpu-hash`` is false but the XDP filter
+  file was built with ``USE_PERCPU_HASH`` set to 1, the default in
+  ``ebpf/xdp_filter.c``. Pinned flow tables that fail the check are
+  replaced by the filter file's tables.
+- SMTP now keeps at most 64 KiB and 1000 ``RCPT TO`` recipients per flow
+  (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
+  logged or matched. See :ref:`suricata-yaml-configure-smtp`.
+- SMTP/MIME stored header values are bounded by ``header-value-depth``
+  (default 2000) and raise ``MIME_LONG_HEADER_VALUE`` past it; ``email.*``
+  logging and matching see at most that many bytes of a header value.
+  A value of 0 for ``header-value-depth`` will truncate all headers.
+- The SMTP/MIME parser stores at most 100 headers per message section;
+  further headers are dropped and ``MIME_MAX_HEADERS`` is raised once per
+  message.
+- The SMTP/MIME parser stores at most 1000 URLs per message and raises the
+  new ``MIME_MAX_URLS`` event for the URLs it drops.
+- The SMTP/MIME parser keeps at most 100 open multipart boundaries and 100
+  attachment names per message, raising ``MIME_MAX_BOUNDARIES`` or
+  ``MIME_MAX_ATTACHMENTS`` once per message when a body exceeds either.
+
+- ``http2`` now limits headers per transaction for each direction (1024 by default).
+
+- With ``stream.reassembly.urgent.policy: oob`` the octet taken out of band is the one the
+  urgent pointer aims at, not the segment's last octet; for ``linux`` and ``old-linux``
+  host-os-policy also when it arrives in a later segment. See :ref:`tcp-urgent-handling`.
+
+- A RST that closes an established session no longer ends inspection when the RST's
+  sender continues: its data resumes the session and raises
+  ``stream.suspected_rst_inject``.
+
+- The ``linux`` ``host-os-policy`` validates RSTs like Linux 3.6 and later do:
+  only a RST at exactly the next expected sequence number, or the one before it
+  after the sender's FIN, closes a session. Use ``old-linux`` for hosts running
+  an older kernel. See :ref:`host-os-policy`.
+
+- A FIN without ACK is rejected in the synchronized states, as endpoints drop it:
+  ``stream.fin_invalid_ack`` is raised and its payload is not reassembled. In IPS
+  mode ``stream.drop-invalid`` drops it.
+
+- In IDS mode, a client ACK for a SYN/ACK that the ``stream.max-synack-queued``
+  queue evicted or refused completes the handshake with the server ISN taken from
+  the ACK, raising ``stream.3whs_right_seq_wrong_ack_evasion``. Inline mode rejects it.
+
+Changes for Plugin Developers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- A probing parser registered with a pattern that needs more data must
+  return ``ALPROTO_UNKNOWN`` within its maximum depth, or set a minimum
+  depth, instead of ``ALPROTO_FAILED``. See :ref:`Protocol detection`.
 
 Upgrading to 8.0.8
 ------------------
@@ -80,8 +190,8 @@ Other Changes
 EVE Changes
 ~~~~~~~~~~~
 
-- NFS eve records are now logged in the flow direction, like SMB, HTTP and
-  DNS records: a record completed on a reply carries the client as
+- NFS eve records are now logged in the flow direction, like SMB and HTTP
+  records: a record completed on a reply carries the client as
   ``src_ip``/``src_port`` where earlier 8.0.x logged the packet's addresses.
   Filters that matched responses on ``src_port 2049`` need ``dest_port 2049`` now.
 

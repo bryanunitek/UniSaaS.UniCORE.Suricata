@@ -1,4 +1,4 @@
-/* Copyright (C) 2018 Open Information Security Foundation
+/* Copyright (C) 2018-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -45,7 +45,6 @@ struct flowv4_keys {
     __u8 ip_proto:1;
     __u16 vlan0:15;
     __u16 vlan1;
-    __u16 vlan2;
 };
 
 struct flowv6_keys {
@@ -58,7 +57,6 @@ struct flowv6_keys {
     __u8 ip_proto:1;
     __u16 vlan0:15;
     __u16 vlan1;
-    __u16 vlan2;
 };
 
 struct pair {
@@ -76,6 +74,7 @@ typedef struct EBPFBypassData_ {
 #define EBPF_XDP_CODE       (1<<1)
 #define EBPF_PINNED_MAPS    (1<<2)
 #define EBPF_XDP_HW_MODE    (1<<3)
+#define EBPF_BYPASS         (1 << 4)
 
 int EBPFGetMapFDByName(const char *iface, const char *name);
 int EBPFLoadFile(const char *iface, const char *path, const char * section,
@@ -85,6 +84,10 @@ int EBPFSetupXDP(const char *iface, int fd, uint8_t flags);
 int EBPFCheckBypassedFlowCreate(ThreadVars *th_v, struct timespec *curtime, void *data);
 
 void EBPFRegisterExtension(void);
+uint16_t EBPFGetPossibleCPUs(void);
+#ifdef UNITTESTS
+void EBPFRegisterTests(void);
+#endif
 
 void EBPFBuildCPUSet(SCConfNode *node, char *iface);
 

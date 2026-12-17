@@ -1,4 +1,4 @@
-/* Copyright (C) 2013-2024 Open Information Security Foundation
+/* Copyright (C) 2013-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -87,6 +87,7 @@
 #include "util-atomic.h"
 #include "util-spm.h"
 #include "util-hash.h"
+#include "util-thash.h"
 #include "util-hashlist.h"
 #include "util-pool.h"
 #include "util-byte.h"
@@ -129,6 +130,10 @@
 #include "source-windivert.h"
 #endif
 
+#ifdef HAVE_PACKET_EBPF
+#include "util-ebpf.h"
+#endif
+
 #endif /* UNITTESTS */
 
 void TmqhSetup (void);
@@ -144,6 +149,7 @@ static void RegisterUnittests(void)
     SigTableRegisterTests();
     HashTableRegisterTests();
     HashListTableRegisterTests();
+    THashRegisterTests();
     PoolRegisterTests();
     ByteRegisterTests();
     MpmRegisterTests();
@@ -220,6 +226,9 @@ static void RegisterUnittests(void)
 #endif
 #ifdef WINDIVERT
     SourceWinDivertRegisterTests();
+#endif
+#ifdef HAVE_PACKET_EBPF
+    EBPFRegisterTests();
 #endif
     SCProtoNameRegisterTests();
     FileRegisterTests();

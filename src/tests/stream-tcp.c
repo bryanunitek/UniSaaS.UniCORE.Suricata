@@ -3297,7 +3297,9 @@ end:
     return ret;
 }
 
-/** \test multiple different SYN/ACK, over the limit */
+/** \test multiple different SYN/ACK, over the queue limit.
+ * The newest state is retained by evicting the oldest queued one, so that the
+ * final ACK of the handshake can still be reconciled. */
 static int StreamTcpTest45(void)
 {
     int ret = 0;
@@ -3359,17 +3361,27 @@ static int StreamTcpTest45(void)
     if (StreamTcpPacket(&tv, p, &stt, &pq) == -1)
         goto end;
 
-    /* SYN/ACK */
+    /* SYN/ACK: over the limit, so the oldest queued state is evicted to make
+     * room for this one: it is the one the client is most likely to ack. */
     tcph.th_seq = htonl(3000);
     tcph.th_ack = htonl(101);
     tcph.th_flags = TH_SYN | TH_ACK;
     p->flowflags = FLOW_PKT_TOCLIENT;
 
-    if (StreamTcpPacket(&tv, p, &stt, &pq) != -1)
+    if (StreamTcpPacket(&tv, p, &stt, &pq) == -1)
         goto end;
 
+    ssn = p->flow->protoctx;
+
+    /* rotating in place must not grow the queue */
+    if (ssn->hs_count != stream_config.max_synack_queued) {
+        printf("hs_count %u != max_synack_queued %u: ", (unsigned)ssn->hs_count,
+                (unsigned)stream_config.max_synack_queued);
+        goto end;
+    }
+
     /* ACK */
-    tcph.th_ack = htonl(1001);
+    tcph.th_ack = htonl(3001);
     tcph.th_seq = htonl(101);
     tcph.th_flags = TH_ACK;
     p->flowflags = FLOW_PKT_TOSERVER;
@@ -3377,15 +3389,13 @@ static int StreamTcpTest45(void)
     if (StreamTcpPacket(&tv, p, &stt, &pq) == -1)
         goto end;
 
-    ssn = p->flow->protoctx;
-
     if (ssn->state != TCP_ESTABLISHED) {
         printf("state not TCP_ESTABLISHED: ");
         goto end;
     }
 
-    if (ssn->server.isn != 1000) {
-        SCLogDebug("ssn->server.isn %" PRIu32 " != %" PRIu32 "", ssn->server.isn, 1000);
+    if (ssn->server.isn != 3000) {
+        SCLogDebug("ssn->server.isn %" PRIu32 " != %" PRIu32 "", ssn->server.isn, 3000);
         goto end;
     }
     if (ssn->client.isn != 100) {
@@ -3400,6 +3410,67 @@ end:
     SCFree(p);
     StreamTcpUTDeinit(stt.ra_ctx);
     return ret;
+}
+
+/** \test SYN/ACK queue over the limit: the rotation evicts the oldest queued
+ *  candidate and keeps the ones queued after it */
+static int StreamTcpTest45b(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+    stream_config.max_synack_queued = 2;
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    tcph.th_flags = TH_SYN;
+    tcph.th_seq = htonl(100);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* 500 becomes the session state, 1000 and 2000 fill the queue, 3000
+     * rotates out the oldest queued one: 1000 */
+    const uint32_t synacks[] = { 500, 1000, 2000, 3000 };
+    for (size_t i = 0; i < sizeof(synacks) / sizeof(synacks[0]); i++) {
+        tcph.th_seq = htonl(synacks[i]);
+        tcph.th_ack = htonl(101);
+        tcph.th_flags = TH_SYN | TH_ACK;
+        p->flowflags = FLOW_PKT_TOCLIENT;
+        FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    }
+
+    TcpSession *ssn = p->flow->protoctx;
+    FAIL_IF_NOT(ssn->hs_count == 2);
+    bool has1000 = false, has2000 = false, has3000 = false;
+    for (const TcpExceptionState *q = ssn->exception; q != NULL; q = q->next) {
+        has1000 |= q->seq == 1000;
+        has2000 |= q->seq == 2000;
+        has3000 |= q->seq == 3000;
+    }
+    FAIL_IF(has1000);
+    FAIL_IF_NOT(has2000);
+    FAIL_IF_NOT(has3000);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
 }
 
 /**
@@ -3497,6 +3568,1655 @@ static int StreamTcpTest48(void)
     PASS;
 }
 
+/** \test a second queued SYN must not cut the urgent hole state off the list
+ *
+ *  StreamTcp3whsStoreSyn appends behind the last handshake node it found; the
+ *  urgent nodes hang behind that node, so the append has to keep them attached.
+ *  Shape: TFO SYN with URG noted a hole in SYN_SENT, then two SYN resends that
+ *  differ from the session (a new TSval is enough), so the second one appends.
+ */
+static int StreamTcpTest52(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    ssn.state = TCP_SYN_SENT;
+    ssn.client.isn = 100;
+
+    const uint64_t memuse0 = SC_ATOMIC_GET(st_memuse);
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, true);
+    FAIL_IF_NULL(h);
+
+    Packet *p = UTHBuildPacket(NULL, 0, IPPROTO_TCP);
+    FAIL_IF_NULL(p);
+
+    /* first resend: no handshake node yet, so the old SYN is prepended */
+    FAIL_IF(StreamTcp3whsStoreSyn(&ssn, p) != 0);
+    FAIL_IF(ssn.hs_count != 1);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false) != h);
+
+    /* second resend: a different SYN, appended behind the first candidate */
+    ssn.client.isn = 200;
+    FAIL_IF(StreamTcp3whsStoreSyn(&ssn, p) != 0);
+    FAIL_IF(ssn.hs_count != 2);
+    /* the urgent node must still be reachable from the session */
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false) != h);
+
+    UTHFreePacket(p);
+    StreamTcpUTClearSession(&ssn);
+    /* and everything charged must have come back */
+    FAIL_IF(SC_ATOMIC_GET(st_memuse) != memuse0);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   After a RST from the client, data from the server does not resume the
+ *          session: a genuine RST is followed by the data the server had in flight.
+ */
+static int StreamTcpTest49Peer(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[] = { 0x41, 0x42, 0x43 };
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    tcph.th_seq = htonl(100);
+    tcph.th_flags = TH_SYN;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    TcpSession *ssn = (TcpSession *)f.protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    tcph.th_flags = TH_RST | TH_ACK;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+
+    /* the rest of a response the server had in flight */
+    tcph.th_seq = htonl(501);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+    FAIL_IF(ssn->server.next_seq != 501);
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        FAIL_IF(p->events.events[i] == STREAM_SUSPECTED_RST_INJECT);
+    }
+    FAIL_IF_NOT(ssn->server.flags & STREAMTCP_STREAM_FLAG_RST_RECV);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   A RST that closes an established session has to arm the post-RST
+ *          tracking, so that traffic from the peer that sent the RST resumes
+ *          inspection and raises stream.suspected_rst_inject.
+ *
+ *  \retval On success it returns 1 and on failure 0.
+ */
+static int StreamTcpTest49(void)
+{
+    bool event_found = false;
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[] = { 0x41, 0x42, 0x43 };
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    TcpSession *ssn;
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    /* SYN */
+    tcph.th_seq = htonl(100);
+    tcph.th_flags = TH_SYN;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* SYN/ACK */
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* ACK */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    ssn = (TcpSession *)f.protoctx;
+    FAIL_IF_NULL(ssn);                      // no session established
+    FAIL_IF(ssn->state != TCP_ESTABLISHED); // state not TCP_ESTABLISHED
+
+    /* a RST from the client: the engine accepts it and closes the session */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_RST | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF(ssn->state != TCP_CLOSED);                      // RST did not close the session
+    FAIL_IF_NOT(ssn->flags & STREAMTCP_FLAG_CLOSED_BY_RST); // CLOSED_BY_RST not set
+
+    /* The stream that received the RST has to carry the marker; without it
+     * neither StreamTcpPacketStateClosed() nor
+     * StreamTcpPacketCheckPostRst() can act on this session. */
+    FAIL_IF_NOT(ssn->server.flags & STREAMTCP_STREAM_FLAG_RST_RECV);
+
+    /* ... but the client ignores the RST and keeps talking */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* inspection of the session resumes */
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);             // session not recovered
+    FAIL_IF(ssn->flags & STREAMTCP_FLAG_CLOSED_BY_RST); // CLOSED_BY_RST still set
+
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        if (p->events.events[i] == STREAM_SUSPECTED_RST_INJECT)
+            event_found = true;
+    }
+    FAIL_IF_NOT(event_found); // stream.suspected_rst_inject event not set
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   A keep-alive from the peer that sent the RST must not disarm the
+ *          post-RST tracking: the session has to stay recoverable so that the
+ *          next packet with payload is inspected again.
+ *
+ *  \retval On success it returns 1 and on failure 0.
+ */
+static int StreamTcpTest50(void)
+{
+    bool event_found = false;
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[] = { 0x41, 0x42, 0x43 };
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    TcpSession *ssn;
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    /* SYN */
+    tcph.th_seq = htonl(100);
+    tcph.th_flags = TH_SYN;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* SYN/ACK */
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* ACK */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    ssn = (TcpSession *)f.protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    /* RST from the client, accepted: session closed */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_RST | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+    FAIL_IF_NOT(ssn->server.flags & STREAMTCP_STREAM_FLAG_RST_RECV);
+
+    /* A keep-alive from the same sender: seq one before next_seq, ack the
+     * peer's last_ack. It carries no data, so it takes a skip path and must
+     * leave the session recoverable. */
+    tcph.th_seq = htonl(100);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF_NOT(
+            ssn->server.flags & STREAMTCP_STREAM_FLAG_RST_RECV); // keep-alive disarmed the tracking
+
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        if (p->events.events[i] == STREAM_SUSPECTED_RST_INJECT)
+            event_found = true;
+    }
+    /* the keep-alive alone proves the peer survived the RST, so the event may
+     * already be raised here; what must not happen is disarming the recovery. */
+
+    /* the client keeps talking */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF(ssn->state != TCP_ESTABLISHED); // session not recovered after keep-alive
+
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        if (p->events.events[i] == STREAM_SUSPECTED_RST_INJECT)
+            event_found = true;
+    }
+    FAIL_IF_NOT(event_found); // stream.suspected_rst_inject event not set
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   Resuming a session that a RST closed has to bring the flow state
+ *          along, otherwise it keeps the closed timeout and reports closed.
+ *
+ *  \retval On success it returns 1 and on failure 0.
+ */
+static int StreamTcpTest51(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[] = { 0x41, 0x42, 0x43 };
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    TcpSession *ssn;
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    /* SYN */
+    tcph.th_seq = htonl(100);
+    tcph.th_flags = TH_SYN;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* SYN/ACK */
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* ACK */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    ssn = (TcpSession *)f.protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+    FAIL_IF(f.flow_state != FLOW_STATE_ESTABLISHED); // flow not established before the RST
+
+    /* RST from the client, accepted: session closed */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_RST | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+    FAIL_IF(f.flow_state != FLOW_STATE_CLOSED); // flow state did not follow the RST
+
+    /* the client ignores the RST and keeps talking: the session resumes */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF(ssn->state != TCP_ESTABLISHED); // session not recovered
+    FAIL_IF(f.flow_state !=
+            FLOW_STATE_ESTABLISHED); // resumed session keeps the closed flow timeout
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \brief test session: 3WHS, linux policy on both streams */
+static TcpSession *StreamTcpTest53Ssn(
+        Packet *p, ThreadVars *tv, StreamTcpThread *stt, PacketQueueNoLock *pq, TCPHdr *tcph)
+{
+    tcph->th_win = htons(5480);
+    tcph->th_flags = TH_SYN;
+    UTHSetTCPHdr(p, tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    tcph->th_ack = htonl(1);
+    tcph->th_flags = TH_SYN | TH_ACK;
+    UTHSetTCPHdr(p, tcph);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    tcph->th_ack = htonl(1);
+    tcph->th_seq = htonl(1);
+    tcph->th_flags = TH_ACK;
+    UTHSetTCPHdr(p, tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    TcpSession *ssn = (TcpSession *)p->flow->protoctx;
+    if (ssn == NULL || ssn->state != TCP_ESTABLISHED || ssn->client.next_seq != 1 ||
+            ssn->server.next_seq != 1) {
+        return NULL;
+    }
+    ssn->client.os_policy = OS_POLICY_LINUX;
+    ssn->server.os_policy = OS_POLICY_LINUX;
+    return ssn;
+}
+
+/** \brief linux policy: a FIN from \a toserver's side, then RSTs from that side
+ *         around it; \retval 1 if only the ones next to the FIN close the session */
+static int StreamTcpTest53FinDirection(bool toserver)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    TcpSession *ssn = StreamTcpTest53Ssn(p, &tv, &stt, &pq, &tcph);
+    FAIL_IF_NULL(ssn);
+    const uint8_t flowflags = toserver ? FLOW_PKT_TOSERVER : FLOW_PKT_TOCLIENT;
+
+    /* before a FIN, rcv_nxt - 1 is no RST a Linux host acts on */
+    tcph.th_seq = htonl(0);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    /* the FIN at 1: the receiver's rcv_nxt becomes 2 */
+    tcph.th_seq = htonl(1);
+    tcph.th_ack = htonl(1);
+    tcph.th_flags = TH_FIN | TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != (toserver ? TCP_CLOSE_WAIT : TCP_FIN_WAIT1));
+
+    /* rcv_nxt + 1 still challenged */
+    tcph.th_seq = htonl(3);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state == TCP_CLOSED);
+
+    /* a client FIN is not in next_seq until acked, a server FIN is: the RST at
+     * rcv_nxt is one past next_seq for the client, at rcv_nxt - 1 one below for
+     * the server */
+    tcph.th_seq = htonl(toserver ? 2 : 1);
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) < 0);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \test Linux takes a RST at rcv_nxt and, once it holds the sender's FIN, at
+ *        rcv_nxt - 1 (tcp_reset_check()) */
+static int StreamTcpTest53Fin(void)
+{
+    FAIL_IF_NOT(StreamTcpTest53FinDirection(true));
+    FAIL_IF_NOT(StreamTcpTest53FinDirection(false));
+    PASS;
+}
+
+/** \test once the server acks the client's FIN, next_seq counts it: a client RST
+ *        at the FIN's own sequence number still resets, one past rcv_nxt does not */
+static int StreamTcpTest53FinAcked(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    TcpSession *ssn = StreamTcpTest53Ssn(p, &tv, &stt, &pq, &tcph);
+    FAIL_IF_NULL(ssn);
+
+    tcph.th_seq = htonl(1);
+    tcph.th_ack = htonl(1);
+    tcph.th_flags = TH_FIN | TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSE_WAIT);
+
+    /* the server acks the FIN */
+    tcph.th_seq = htonl(1);
+    tcph.th_ack = htonl(2);
+    tcph.th_flags = TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->client.next_seq != 2);
+
+    tcph.th_seq = htonl(3);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state == TCP_CLOSED);
+
+    tcph.th_seq = htonl(1);
+    UTHSetTCPHdr(p, &tcph);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) < 0);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \test a midstream pickup on a client FIN starts in FIN_WAIT1: no server FIN
+ *        there, so a server RST one below its next_seq stays challenged */
+static int StreamTcpTest53FinMidstream(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[4] = { 'a', 'b', 'c', 'd' };
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    stream_config.midstream = true;
+
+    tcph.th_win = htons(5480);
+    tcph.th_seq = htonl(10);
+    tcph.th_ack = htonl(20);
+    tcph.th_flags = TH_FIN | TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    TcpSession *ssn = (TcpSession *)p->flow->protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_FIN_WAIT1);
+    FAIL_IF(ssn->server.next_seq != 20);
+    ssn->client.os_policy = OS_POLICY_LINUX;
+    ssn->server.os_policy = OS_POLICY_LINUX;
+
+    p->payload = NULL;
+    p->payload_len = 0;
+    tcph.th_seq = htonl(19);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state == TCP_CLOSED);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+typedef struct StreamTcpTest53Pkt_ {
+    uint8_t flowflags;
+    uint8_t th_flags;
+    uint32_t seq;
+    uint32_t ack;
+    uint8_t state; /**< state the packet leads to */
+} StreamTcpTest53Pkt;
+
+/** \brief linux policy: run \a pkts after the 3WHS, then a RST at \a seq from the
+ *         \a flowflags side; \retval 1 if it closes the session exactly if \a valid */
+static int StreamTcpTest53Close(const StreamTcpTest53Pkt *pkts, const size_t n,
+        const uint8_t flowflags, const uint32_t seq, const bool valid)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    TcpSession *ssn = StreamTcpTest53Ssn(p, &tv, &stt, &pq, &tcph);
+    FAIL_IF_NULL(ssn);
+    for (size_t i = 0; i < n; i++) {
+        tcph.th_seq = htonl(pkts[i].seq);
+        tcph.th_ack = htonl(pkts[i].ack);
+        tcph.th_flags = pkts[i].th_flags;
+        UTHSetTCPHdr(p, &tcph);
+        p->flowflags = pkts[i].flowflags;
+        FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+        FAIL_IF(ssn->state != pkts[i].state);
+    }
+
+    tcph.th_seq = htonl(seq);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    const int r = StreamTcpPacket(&tv, p, &stt, &pq);
+    FAIL_IF(valid != (r == 0 && ssn->state == TCP_CLOSED));
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \test a server FIN+ACK in FIN_WAIT1 that acks a client FIN never seen leads to
+ *        TIME_WAIT: the client gets the exact check only */
+static int StreamTcpTest53FinInferred(void)
+{
+    const StreamTcpTest53Pkt pkts[] = {
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 1, TCP_FIN_WAIT1 },
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 2, TCP_TIME_WAIT },
+    };
+    const size_t n = ARRAY_SIZE(pkts);
+    FAIL_IF_NOT(StreamTcpTest53Close(pkts, n, FLOW_PKT_TOSERVER, 1, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(pkts, n, FLOW_PKT_TOSERVER, 3, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(pkts, n, FLOW_PKT_TOSERVER, 2, true));
+    PASS;
+}
+
+/** \test both sides sent a FIN at 1: Linux resets at 2, and at 1 only while the
+ *        receiver's own FIN is not acked (LAST_ACK, CLOSING) */
+static int StreamTcpTest53FinBoth(void)
+{
+    /* server first: the client is in LAST_ACK, the server in TIME_WAIT */
+    const StreamTcpTest53Pkt srv[] = {
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 1, TCP_FIN_WAIT1 },
+        { FLOW_PKT_TOSERVER, TH_ACK, 1, 2, TCP_FIN_WAIT2 },
+        { FLOW_PKT_TOSERVER, TH_FIN | TH_ACK, 1, 2, TCP_TIME_WAIT },
+    };
+    const size_t ns = ARRAY_SIZE(srv);
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOSERVER, 0, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOSERVER, 1, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOSERVER, 2, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOCLIENT, 0, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOCLIENT, 1, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOCLIENT, 2, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOCLIENT, 3, false));
+
+    /* client first: the server is in LAST_ACK, the client in TIME_WAIT */
+    const StreamTcpTest53Pkt cli[] = {
+        { FLOW_PKT_TOSERVER, TH_FIN | TH_ACK, 1, 1, TCP_CLOSE_WAIT },
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 2, TCP_LAST_ACK },
+    };
+    const size_t nc = ARRAY_SIZE(cli);
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOSERVER, 0, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOSERVER, 1, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOSERVER, 2, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOSERVER, 3, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOCLIENT, 1, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOCLIENT, 2, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOCLIENT, 3, false));
+    PASS;
+}
+
+/** \test a FIN behind a hole is held, not consumed: the receiver's rcv_nxt stays at
+ *        the hole, so a RST one past the FIN does not reset */
+static int StreamTcpTest53FinHole(void)
+{
+    /* server FIN first, then a client FIN at 5 with 1-4 missing */
+    const StreamTcpTest53Pkt fw1[] = {
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 1, TCP_FIN_WAIT1 },
+        { FLOW_PKT_TOSERVER, TH_FIN | TH_ACK, 5, 2, TCP_TIME_WAIT },
+    };
+    FAIL_IF_NOT(StreamTcpTest53Close(fw1, ARRAY_SIZE(fw1), FLOW_PKT_TOSERVER, 6, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(fw1, ARRAY_SIZE(fw1), FLOW_PKT_TOSERVER, 1, true));
+
+    /* client FIN first, at 5 with 1-4 missing */
+    const StreamTcpTest53Pkt cw[] = {
+        { FLOW_PKT_TOSERVER, TH_FIN | TH_ACK, 5, 1, TCP_CLOSE_WAIT },
+    };
+    FAIL_IF_NOT(StreamTcpTest53Close(cw, ARRAY_SIZE(cw), FLOW_PKT_TOSERVER, 6, false));
+    PASS;
+}
+
+/** \brief RST at rcv_nxt + 1 rejected in both directions, rcv_nxt closes */
+static int StreamTcpTest53Direction(bool toserver)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    int ret = 0;
+
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    TcpSession *ssn = StreamTcpTest53Ssn(p, &tv, &stt, &pq, &tcph);
+    if (ssn == NULL) {
+        printf("failed to set up the session\n");
+        goto end;
+    }
+
+    /* one seq past rcv_nxt is not a RST a Linux host acts on */
+    for (int dir = 0; dir < 2; dir++) {
+        tcph.th_seq = htonl(2);
+        tcph.th_flags = TH_RST;
+        UTHSetTCPHdr(p, &tcph);
+        p->flowflags = dir == 0 ? FLOW_PKT_TOSERVER : FLOW_PKT_TOCLIENT;
+        if (StreamTcpPacket(&tv, p, &stt, &pq) != -1) {
+            printf("RST at rcv_nxt + 1 was not rejected (dir %d)\n", dir);
+            goto end;
+        }
+        if (ssn->state != TCP_ESTABLISHED) {
+            printf("session closed by a RST at rcv_nxt + 1 (dir %d)\n", dir);
+            goto end;
+        }
+    }
+
+    /* an exact rcv_nxt is a valid RST */
+    tcph.th_seq = htonl(1);
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = toserver ? FLOW_PKT_TOSERVER : FLOW_PKT_TOCLIENT;
+    if (StreamTcpPacket(&tv, p, &stt, &pq) < 0) {
+        printf("failed in processing a RST at rcv_nxt\n");
+        goto end;
+    }
+    if (ssn->state != TCP_CLOSED) {
+        printf("session not closed by a RST at rcv_nxt\n");
+        goto end;
+    }
+
+    ret = 1;
+end:
+    if (p->flow != NULL && p->flow->protoctx != NULL) {
+        StreamTcpSessionClear(p->flow->protoctx);
+    }
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    return ret;
+}
+
+/**
+ * \test   Linux >= 3.6 only resets a connection for a RST that carries
+ *          exactly rcv_nxt (RFC 5961 3.2). A RST inside the window but one
+ *          seq past rcv_nxt is answered with a challenge ACK by the host and
+ *          must not close the session here either, as that would stop
+ *          reassembly for a connection the host still has open.
+ */
+static int StreamTcpTest53(void)
+{
+    if (!StreamTcpTest53Direction(true)) {
+        printf("toserver direction failed\n");
+        return 0;
+    }
+    if (!StreamTcpTest53Direction(false)) {
+        printf("toclient direction failed\n");
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ *  \brief  Redmine #9266: next_win must slide in CLOSE_WAIT
+ *
+ *  The client half-closes, the server keeps streaming. Each client ACK
+ *  carries the window to apply along with the ack value, so the ACK bound has
+ *  to be refreshed here as it is in ESTABLISHED and FIN_WAIT2. Without it
+ *  next_win stays at the value the last pre-CLOSE_WAIT packet set, and once
+ *  the server has sent beyond that edge the ACKs of data we did send are
+ *  rejected as stream.closewait_invalid_ack.
+ */
+static int StreamTcpTest54(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    static uint8_t payload[4000];
+    TCPHdr tcph;
+    TcpSession *ssn;
+    int ret = 0;
+    PacketQueueNoLock pq;
+
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(pq));
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    UTHSetTCPHdr(p, &tcph);
+
+#define TCPPKT(flags, s, a, w, dir)                                                                \
+    do {                                                                                           \
+        tcph.th_flags = (flags);                                                                   \
+        tcph.th_seq = htonl(s);                                                                    \
+        tcph.th_ack = htonl(a);                                                                    \
+        tcph.th_win = htons(w);                                                                    \
+        p->flowflags = (dir);                                                                      \
+        if (StreamTcpPacket(&tv, p, &stt, &pq) == -1) {                                            \
+            printf("packet rejected: flags %u seq %u ack %u\n", (unsigned)(flags), (unsigned)(s),  \
+                    (unsigned)(a));                                                                \
+            goto end;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+    TCPPKT(TH_SYN, 0, 0, 5480, FLOW_PKT_TOSERVER);
+    TCPPKT(TH_SYN | TH_ACK, 0, 1, 5480, FLOW_PKT_TOCLIENT);
+    TCPPKT(TH_ACK, 1, 1, 5480, FLOW_PKT_TOSERVER);
+
+    ssn = (TcpSession *)p->flow->protoctx;
+    if (ssn == NULL || ssn->state != TCP_ESTABLISHED) {
+        printf("state should be TCP_ESTABLISHED\n");
+        goto end;
+    }
+
+    /* request, then the server acks it */
+    p->payload = payload;
+    p->payload_len = 3;
+    TCPPKT(TH_PUSH | TH_ACK, 1, 1, 5480, FLOW_PKT_TOSERVER);
+    p->payload_len = 0;
+    TCPPKT(TH_ACK, 1, 4, 5480, FLOW_PKT_TOCLIENT);
+
+    /* client half closes and shrinks the window for server data to 4096 */
+    TCPPKT(TH_FIN | TH_ACK, 4, 1, 4096, FLOW_PKT_TOSERVER);
+    if (ssn->state != TCP_CLOSE_WAIT) {
+        printf("state should be TCP_CLOSE_WAIT\n");
+        goto end;
+    }
+    if (ssn->server.last_ack != 1) {
+        printf("server last_ack should be 1\n");
+        goto end;
+    }
+
+    /* response in bursts, one client ACK per burst */
+    p->payload_len = 4000;
+    TCPPKT(TH_PUSH | TH_ACK, 1, 4, 5480, FLOW_PKT_TOCLIENT);
+    p->payload_len = 0;
+    TCPPKT(TH_ACK, 4, 4001, 4096, FLOW_PKT_TOSERVER);
+    if (ssn->server.last_ack != 4001 || ssn->server.next_win != 4001 + 4096) {
+        printf("next_win not slid: last_ack %u next_win %u\n", ssn->server.last_ack,
+                ssn->server.next_win);
+        goto end;
+    }
+
+    p->payload_len = 4000;
+    TCPPKT(TH_PUSH | TH_ACK, 4001, 4, 5480, FLOW_PKT_TOCLIENT);
+    p->payload_len = 0;
+    /* 8001 sits past the bound a non-updated next_win leaves behind */
+    TCPPKT(TH_ACK, 4, 8001, 4096, FLOW_PKT_TOSERVER);
+    if (ssn->server.last_ack != 8001 || p->events.cnt != 0) {
+        printf("ack of sent data rejected: last_ack %u events %u\n", ssn->server.last_ack,
+                p->events.cnt);
+        goto end;
+    }
+
+#undef TCPPKT
+
+    ret = 1;
+end:
+    if (p->flow->protoctx != NULL) {
+        StreamTcpSessionClear(p->flow->protoctx);
+    }
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    return ret;
+}
+
+/* Mirror of Test49: the server half closes, so the FIN carries the ack
+ * advance for the uploading direction and is the only chance to slide
+ * client.next_win before the next segment is judged. */
+static int StreamTcpTest55(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    static uint8_t payload[1000];
+    TCPHdr tcph;
+    TcpSession *ssn;
+    int ret = 0;
+    PacketQueueNoLock pq;
+
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(pq));
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    UTHSetTCPHdr(p, &tcph);
+
+#define TCPPKT(flags, s, a, w, dir)                                                                \
+    do {                                                                                           \
+        tcph.th_flags = (flags);                                                                   \
+        tcph.th_seq = htonl(s);                                                                    \
+        tcph.th_ack = htonl(a);                                                                    \
+        tcph.th_win = htons(w);                                                                    \
+        p->flowflags = (dir);                                                                      \
+        if (StreamTcpPacket(&tv, p, &stt, &pq) == -1) {                                            \
+            printf("packet rejected: flags %u seq %u ack %u\n", (unsigned)(flags), (unsigned)(s),  \
+                    (unsigned)(a));                                                                \
+            goto end;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+    TCPPKT(TH_SYN, 0, 0, 5480, FLOW_PKT_TOSERVER);
+    TCPPKT(TH_SYN | TH_ACK, 0, 1, 4096, FLOW_PKT_TOCLIENT);
+    TCPPKT(TH_ACK, 1, 1, 5480, FLOW_PKT_TOSERVER);
+
+    ssn = (TcpSession *)p->flow->protoctx;
+    if (ssn == NULL || ssn->state != TCP_ESTABLISHED) {
+        printf("state should be TCP_ESTABLISHED\n");
+        goto end;
+    }
+    if (ssn->client.next_win != 1 + 4096) {
+        printf("client next_win after handshake: %u\n", ssn->client.next_win);
+        goto end;
+    }
+
+    /* upload 4000 bytes, left unacked */
+    for (uint8_t i = 0; i < 4; i++) {
+        p->payload = payload;
+        p->payload_len = 1000;
+        TCPPKT(TH_PUSH | TH_ACK, 1 + i * 1000, 1, 5480, FLOW_PKT_TOSERVER);
+    }
+    p->payload_len = 0;
+
+    /* server acks the whole burst and half closes; seq is past its SYN/ACK */
+    TCPPKT(TH_FIN | TH_ACK, 1, 4001, 4096, FLOW_PKT_TOCLIENT);
+    if (ssn->state != TCP_FIN_WAIT1) {
+        printf("state should be TCP_FIN_WAIT1\n");
+        goto end;
+    }
+    if (ssn->client.last_ack != 4001) {
+        printf("client last_ack should be 4001, is %u\n", ssn->client.last_ack);
+        goto end;
+    }
+    if (ssn->client.next_win != 4001 + 4096) {
+        printf("next_win not slid by the FIN: last_ack %u next_win %u\n", ssn->client.last_ack,
+                ssn->client.next_win);
+        goto end;
+    }
+
+    /* client keeps uploading and acks the FIN */
+    p->payload = payload;
+    p->payload_len = 1000;
+    TCPPKT(TH_PUSH | TH_ACK, 4001, 1, 5480, FLOW_PKT_TOSERVER);
+    p->payload_len = 0;
+    TCPPKT(TH_ACK, 2, 5001, 4096, FLOW_PKT_TOCLIENT);
+    if (ssn->client.last_ack != 5001 || p->events.cnt != 0) {
+        printf("ack of uploaded data rejected: last_ack %u events %u\n", ssn->client.last_ack,
+                p->events.cnt);
+        goto end;
+    }
+
+#undef TCPPKT
+
+    ret = 1;
+end:
+    if (p->flow->protoctx != NULL) {
+        StreamTcpSessionClear(p->flow->protoctx);
+    }
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    return ret;
+}
+
+/**
+ *  \test   A midstream pickup does not start from a FIN without ACK: an endpoint
+ *          drops it, so the session starts from the real data.
+ */
+static int StreamTcpTest56Midstream(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t fake[4] = { 'F', 'A', 'K', 'E' };
+    uint8_t real[4] = { 'R', 'E', 'A', 'L' };
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    stream_config.midstream = true;
+
+    tcph.th_win = htons(5480);
+    tcph.th_seq = htonl(10);
+    tcph.th_flags = TH_FIN | TH_PUSH;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = fake;
+    p->payload_len = sizeof(fake);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF_NOT_NULL(p->flow->protoctx);
+
+    tcph.th_ack = htonl(20);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->payload = real;
+    p->payload_len = sizeof(real);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    TcpSession *ssn = (TcpSession *)p->flow->protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+    FAIL_IF(ssn->client.next_seq != 10 + sizeof(real));
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   A FIN without ACK on an established session must be rejected: an
+ *          endpoint drops it, so its payload may not be reassembled in place of
+ *          the data the real segment at the same sequence number carries.
+ */
+static int StreamTcpTest56(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    uint8_t fake[4] = { 'F', 'A', 'K', 'E' };
+    uint8_t real[4] = { 'R', 'E', 'A', 'L' };
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    tcph.th_win = htons(5480);
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    tcph.th_flags = TH_SYN;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    tcph.th_ack = htonl(1);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    tcph.th_ack = htonl(1);
+    tcph.th_seq = htonl(1);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    TcpSession *ssn = p->flow->protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    /* FIN without ACK carrying data: dropped, no state or seq progress */
+    tcph.th_flags = TH_FIN;
+    tcph.th_ack = 0;
+    tcph.th_seq = htonl(1);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = fake;
+    p->payload_len = sizeof(fake);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+    FAIL_IF(ssn->client.next_seq != 1);
+
+    /* the real data at the same sequence number is accepted and reassembled */
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    tcph.th_ack = htonl(1);
+    p->payload = real;
+    p->payload_len = sizeof(real);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->client.next_seq != 1 + sizeof(real));
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+static TcpSession *StreamTcpTestFinSetup(
+        Packet *p, TCPHdr *tcph, ThreadVars *tv, StreamTcpThread *stt, PacketQueueNoLock *pq)
+{
+    tcph->th_win = htons(5480);
+    tcph->th_flags = TH_SYN;
+    UTHSetTCPHdr(p, tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    tcph->th_ack = htonl(1);
+    tcph->th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    tcph->th_ack = htonl(1);
+    tcph->th_seq = htonl(1);
+    tcph->th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    return p->flow->protoctx;
+}
+
+/**
+ *  \test   ACK-less FIN with data on a CLOSE_WAIT session (client half-closed)
+ *          must be rejected, so the server stream keeps the real data.
+ */
+static int StreamTcpTest57(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    uint8_t fake[4] = { 'F', 'A', 'K', 'E' };
+    uint8_t real[4] = { 'R', 'E', 'A', 'L' };
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&pq, 0, sizeof(pq));
+    memset(&f, 0, sizeof(f));
+    memset(&tv, 0, sizeof(tv));
+    memset(&stt, 0, sizeof(stt));
+    memset(&tcph, 0, sizeof(tcph));
+
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    TcpSession *ssn = StreamTcpTestFinSetup(p, &tcph, &tv, &stt, &pq);
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    /* client half-closes */
+    tcph.th_flags = TH_FIN | TH_ACK;
+    tcph.th_ack = htonl(1);
+    tcph.th_seq = htonl(1);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSE_WAIT);
+
+    const uint32_t before = ssn->server.next_seq;
+
+    /* ACK-less FIN with data from the server: rejected */
+    tcph.th_flags = TH_FIN;
+    tcph.th_ack = 0;
+    tcph.th_seq = htonl(1);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    p->payload = fake;
+    p->payload_len = sizeof(fake);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state != TCP_CLOSE_WAIT);
+    FAIL_IF(ssn->server.next_seq != before);
+
+    /* the real segment at the same sequence number is accepted */
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    tcph.th_ack = htonl(1);
+    p->payload = real;
+    p->payload_len = sizeof(real);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->server.next_seq != before + sizeof(real));
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   ACK-less FIN with data on a FIN_WAIT1 session (server half-closed)
+ *          must be rejected, so the client stream keeps the real data.
+ */
+static int StreamTcpTest58(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    uint8_t fake[4] = { 'F', 'A', 'K', 'E' };
+    uint8_t real[4] = { 'R', 'E', 'A', 'L' };
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&pq, 0, sizeof(pq));
+    memset(&f, 0, sizeof(f));
+    memset(&tv, 0, sizeof(tv));
+    memset(&stt, 0, sizeof(stt));
+    memset(&tcph, 0, sizeof(tcph));
+
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    TcpSession *ssn = StreamTcpTestFinSetup(p, &tcph, &tv, &stt, &pq);
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    /* server half-closes */
+    tcph.th_flags = TH_FIN | TH_ACK;
+    tcph.th_ack = htonl(1);
+    tcph.th_seq = htonl(1);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_FIN_WAIT1);
+
+    const uint32_t before = ssn->client.next_seq;
+
+    /* ACK-less FIN with data from the client: rejected */
+    tcph.th_flags = TH_FIN;
+    tcph.th_ack = 0;
+    tcph.th_seq = htonl(1);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = fake;
+    p->payload_len = sizeof(fake);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state != TCP_FIN_WAIT1);
+    FAIL_IF(ssn->client.next_seq != before);
+
+    /* the real segment at the same sequence number is accepted */
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    tcph.th_ack = htonl(1);
+    p->payload = real;
+    p->payload_len = sizeof(real);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->client.next_seq != before + sizeof(real));
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   RST|FIN without ACK on an established session is still a RST:
+ *          it is handled by sequence number and closes the session.
+ */
+static int StreamTcpTest59(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&pq, 0, sizeof(pq));
+    memset(&f, 0, sizeof(f));
+    memset(&tv, 0, sizeof(tv));
+    memset(&stt, 0, sizeof(stt));
+    memset(&tcph, 0, sizeof(tcph));
+
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    TcpSession *ssn = StreamTcpTestFinSetup(p, &tcph, &tv, &stt, &pq);
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    tcph.th_flags = TH_RST | TH_FIN;
+    tcph.th_ack = 0;
+    tcph.th_seq = htonl(1);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   ACK-less FIN with data on a SYN_RECV session must be rejected, so
+ *          the real data at the same sequence number is reassembled.
+ */
+static int StreamTcpTest60(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    uint8_t fake[4] = { 'F', 'A', 'K', 'E' };
+    uint8_t real[4] = { 'R', 'E', 'A', 'L' };
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&pq, 0, sizeof(pq));
+    memset(&f, 0, sizeof(f));
+    memset(&tv, 0, sizeof(tv));
+    memset(&stt, 0, sizeof(stt));
+    memset(&tcph, 0, sizeof(tcph));
+
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    tcph.th_win = htons(5480);
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    tcph.th_flags = TH_SYN;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* SYN/ACK only: session stays in SYN_RECV */
+    tcph.th_ack = htonl(1);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    TcpSession *ssn = p->flow->protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_SYN_RECV);
+
+    /* ACK-less FIN with data: rejected, no state progress */
+    tcph.th_flags = TH_FIN;
+    tcph.th_ack = 0;
+    tcph.th_seq = htonl(1);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = fake;
+    p->payload_len = sizeof(fake);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state != TCP_SYN_RECV);
+    FAIL_IF(ssn->client.next_seq != 1);
+
+    /* the real data at the same sequence number completes the handshake */
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    tcph.th_ack = htonl(1);
+    p->payload = real;
+    p->payload_len = sizeof(real);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+    FAIL_IF(ssn->client.next_seq != 1 + sizeof(real));
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \brief run a SYN, the given SYN/ACKs and a client ACK for \a acked through a
+ *         new session with a queue of \a limit; window scale 7 on all of them.
+ *         The first SYN/ACK has a TSval far ahead and a window of 512, the others
+ *         TSval 50 and 5480.
+ *  \param ack_tsval the ACK's timestamp, 0 for no timestamps; the SYN's is 10
+ *  \param r the StreamTcpPacket result for the ACK
+ *  \param client_ws the client's own scale (server.wscale), known from its SYN
+ *  \retval 0 on a setup failure */
+static int StreamTcpTestUnqueuedSynAck(uint8_t limit, const uint32_t *synacks, size_t n,
+        uint32_t acked, bool inline_mode, uint32_t ack_tsval, int *r, uint32_t *isn, int *state,
+        uint8_t *wscale, uint32_t *server_ts, uint32_t *client_win, uint8_t *client_ws)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+    if (inline_mode)
+        StreamTcpUTInitInline();
+    stream_config.max_synack_queued = limit;
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+    p->l4.vars.tcp.wscale_set = true;
+    p->l4.vars.tcp.wscale = 7;
+    p->l4.vars.tcp.ts_set = ack_tsval != 0;
+    p->l4.vars.tcp.ts_val = 10;
+
+    tcph.th_flags = TH_SYN;
+    tcph.th_seq = htonl(100);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    p->l4.vars.tcp.ts_ecr = 10;
+    for (size_t i = 0; i < n; i++) {
+        p->l4.vars.tcp.ts_val = i == 0 ? 0x70000000 : 50;
+        tcph.th_win = htons(i == 0 ? 512 : 5480);
+        tcph.th_seq = htonl(synacks[i]);
+        tcph.th_ack = htonl(101);
+        tcph.th_flags = TH_SYN | TH_ACK;
+        p->flowflags = FLOW_PKT_TOCLIENT;
+        (void)StreamTcpPacket(&tv, p, &stt, &pq);
+    }
+
+    p->l4.vars.tcp.ts_val = ack_tsval;
+    p->l4.vars.tcp.ts_ecr = 50;
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(acked + 1);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    *r = StreamTcpPacket(&tv, p, &stt, &pq);
+
+    TcpSession *ssn = p->flow->protoctx;
+    *isn = ssn->server.isn;
+    *state = ssn->state;
+    *wscale = ssn->client.wscale;
+    *server_ts = ssn->server.last_ts;
+    *client_win = ssn->client.window;
+    *client_ws = ssn->server.wscale;
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    return 1;
+}
+
+/** \test a limit of 0 refuses the first alternate SYN/ACK; its ACK completes the
+ *        handshake with the ISN it names, the TSval it echoes and the widest window
+ *        and scale, not those of the first SYN/ACK */
+static int StreamTcpTest61(void)
+{
+    const uint32_t synacks[] = { 500, 1000 };
+    int r = 0;
+    uint32_t isn = 0;
+    int state = 0;
+    uint8_t wscale = 0;
+    uint32_t ts = 0;
+    uint32_t win = 0;
+    uint8_t cws = 0;
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            0, synacks, 2, 1000, false, 0, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r == -1);
+    FAIL_IF_NOT(state == TCP_ESTABLISHED);
+    FAIL_IF_NOT(isn == 1000);
+    FAIL_IF_NOT(wscale == TCP_WSCALE_MAX);
+    FAIL_IF_NOT(win == UINT16_MAX);
+    FAIL_IF_NOT(cws == 7);
+    PASS;
+}
+
+/** \test the candidate the client acks was rotated out of the queue */
+static int StreamTcpTest62(void)
+{
+    /* 500 becomes the session state, 1000 is queued, 2000 rotates it out */
+    const uint32_t synacks[] = { 500, 1000, 2000 };
+    int r = 0;
+    uint32_t isn = 0;
+    int state = 0;
+    uint8_t wscale = 0;
+    uint32_t ts = 0;
+    uint32_t win = 0;
+    uint8_t cws = 0;
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            1, synacks, 3, 1000, false, 0, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r == -1);
+    FAIL_IF_NOT(state == TCP_ESTABLISHED);
+    FAIL_IF_NOT(isn == 1000);
+    FAIL_IF_NOT(win == UINT16_MAX);
+    FAIL_IF_NOT(cws == 7);
+    PASS;
+}
+
+/** \test inline, the ACK for an evicted candidate is still rejected */
+static int StreamTcpTest63(void)
+{
+    const uint32_t synacks[] = { 500, 1000, 2000 };
+    int r = 0;
+    uint32_t isn = 0;
+    int state = 0;
+    uint8_t wscale = 0;
+    uint32_t ts = 0;
+    uint32_t win = 0;
+    uint8_t cws = 0;
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            1, synacks, 3, 1000, true, 0, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r != -1);
+    FAIL_IF_NOT(state == TCP_SYN_RECV);
+    FAIL_IF_NOT(isn == 500);
+    FAIL_IF_NOT(cws == 7);
+    PASS;
+}
+
+/** \test an ACK the timestamp check rejects leaves the handshake as it was; one
+ *        it accepts still completes it */
+static int StreamTcpTest64(void)
+{
+    const uint32_t synacks[] = { 500, 1000 };
+    int r = 0;
+    uint32_t isn = 0;
+    int state = 0;
+    uint8_t wscale = 0;
+    uint32_t ts = 0;
+    uint32_t win = 0;
+    uint8_t cws = 0;
+    /* timestamp 2 after the SYN's 10 */
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            0, synacks, 2, 1000, false, 2, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r != -1);
+    FAIL_IF_NOT(state == TCP_SYN_RECV);
+    FAIL_IF_NOT(isn == 500);
+
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            0, synacks, 2, 1000, false, 11, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r == -1);
+    FAIL_IF_NOT(state == TCP_ESTABLISHED);
+    FAIL_IF_NOT(isn == 1000);
+    /* the TSval the ACK echoes, not the first SYN/ACK's */
+    FAIL_IF_NOT(ts == 50);
+    FAIL_IF_NOT(cws == 7);
+    PASS;
+}
+
 void StreamTcpRegisterTests(void)
 {
     UtRegisterTest("StreamTcpTest01 -- TCP session allocation", StreamTcpTest01);
@@ -3554,10 +5274,51 @@ void StreamTcpRegisterTests(void)
     UtRegisterTest("StreamTcpTest43 -- SYN/ACK queue", StreamTcpTest43);
     UtRegisterTest("StreamTcpTest44 -- SYN/ACK queue", StreamTcpTest44);
     UtRegisterTest("StreamTcpTest45 -- SYN/ACK queue", StreamTcpTest45);
+    UtRegisterTest(
+            "StreamTcpTest45b -- SYN/ACK queue rotation evicts the oldest", StreamTcpTest45b);
 
     UtRegisterTest("StreamTcpTest46 -- ACK tracking past a stale reassembly base", StreamTcpTest46);
     UtRegisterTest("StreamTcpTest47 -- ACK bound by base_seq while reassembling", StreamTcpTest47);
     UtRegisterTest("StreamTcpTest48 -- #6865 ack shape on a stopped direction", StreamTcpTest48);
+    UtRegisterTest("StreamTcpTest52 -- queued SYN keeps urgent state", StreamTcpTest52);
+    UtRegisterTest("StreamTcpTest49 -- RST in established state arms the "
+                   "post-RST check",
+            StreamTcpTest49);
+    UtRegisterTest("StreamTcpTest49Peer -- data from the RST receiver does not resume the session",
+            StreamTcpTest49Peer);
+    UtRegisterTest("StreamTcpTest50 -- keep-alive from the RST sender must not "
+                   "disarm the post-RST check",
+            StreamTcpTest50);
+    UtRegisterTest(
+            "StreamTcpTest51 -- resuming after a RST restores the flow state", StreamTcpTest51);
+    UtRegisterTest(
+            "StreamTcpTest53Fin -- linux policy RST next to the sender's FIN", StreamTcpTest53Fin);
+    UtRegisterTest("StreamTcpTest53FinInferred -- linux policy RST after an inferred client FIN",
+            StreamTcpTest53FinInferred);
+    UtRegisterTest("StreamTcpTest53FinBoth -- linux policy RST once both sides sent a FIN",
+            StreamTcpTest53FinBoth);
+    UtRegisterTest("StreamTcpTest53FinHole -- linux policy RST after a FIN behind a hole",
+            StreamTcpTest53FinHole);
+    UtRegisterTest("StreamTcpTest53FinAcked -- linux policy RST at an acked client FIN",
+            StreamTcpTest53FinAcked);
+    UtRegisterTest("StreamTcpTest53FinMidstream -- linux policy RST after a FIN pickup",
+            StreamTcpTest53FinMidstream);
+    UtRegisterTest("StreamTcpTest53 -- linux policy RST seq validation", StreamTcpTest53);
+    UtRegisterTest("StreamTcpTest54 -- next_win slides in CLOSE_WAIT", StreamTcpTest54);
+    UtRegisterTest("StreamTcpTest55 -- next_win slides on a FIN into FIN_WAIT1", StreamTcpTest55);
+    UtRegisterTest("StreamTcpTest56 -- FIN without ACK on established session", StreamTcpTest56);
+    UtRegisterTest("StreamTcpTest56Midstream -- no midstream pickup on a FIN without ACK",
+            StreamTcpTest56Midstream);
+    UtRegisterTest("StreamTcpTest57 -- FIN without ACK on CLOSE_WAIT session", StreamTcpTest57);
+    UtRegisterTest("StreamTcpTest58 -- FIN without ACK on FIN_WAIT1 session", StreamTcpTest58);
+    UtRegisterTest(
+            "StreamTcpTest59 -- RST|FIN without ACK still closes the session", StreamTcpTest59);
+    UtRegisterTest("StreamTcpTest60 -- FIN without ACK on SYN_RECV session", StreamTcpTest60);
+    UtRegisterTest("StreamTcpTest61 -- ACK for a refused SYN/ACK", StreamTcpTest61);
+    UtRegisterTest("StreamTcpTest62 -- ACK for an evicted SYN/ACK", StreamTcpTest62);
+    UtRegisterTest(
+            "StreamTcpTest63 -- inline rejects the ACK for an evicted SYN/ACK", StreamTcpTest63);
+    UtRegisterTest("StreamTcpTest64 -- timestamp check before the ACK recovery", StreamTcpTest64);
 
     /* set up the reassembly tests as well */
     StreamTcpReassembleRegisterTests();

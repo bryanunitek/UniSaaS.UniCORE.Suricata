@@ -109,6 +109,10 @@ const struct DecodeEvents_ DEvents[] = {
             "decoder.icmpv4.ipv4_unknown_ver",
             ICMPV4_IPV4_UNKNOWN_VER,
     },
+    {
+            "decoder.icmpv4.ipv4_emb_addr_mismatch",
+            ICMPV4_IPV4_EMB_ADDR_MISMATCH,
+    },
 
     /* ICMPv6 EVENTS */
     {
@@ -890,12 +894,20 @@ const struct DecodeEvents_ DEvents[] = {
             STREAM_REASSEMBLY_INSERT_LIMIT,
     },
     {
+            "stream.reassembly_region_limit",
+            STREAM_REASSEMBLY_REGION_LIMIT,
+    },
+    {
             "stream.reassembly_insert_invalid",
             STREAM_REASSEMBLY_INSERT_INVALID,
     },
     {
             "stream.reassembly_urgent_oob_limit_reached",
             STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED,
+    },
+    {
+            "stream.reassembly_urgent_oob_not_kept",
+            STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT,
     },
 
     /* ARP EVENTS */

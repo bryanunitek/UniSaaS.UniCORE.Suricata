@@ -1309,11 +1309,19 @@ typedef struct DetectEngineThreadCtx_ {
     ThreadVars *tv;
 
     uint32_t mt_det_ctxs_cnt;
+    /* explicit padding: keeps implicit padding below the scan-build
+     * optin.performance.Padding threshold */
+#if __WORDSIZE == 64
+    uint8_t _pad0[4];
+#endif
     struct DetectEngineThreadCtx_ **mt_det_ctxs;
     HashTable *mt_det_ctxs_hash;
 
     struct DetectEngineTenantMapping_ *tenant_array;
     uint32_t tenant_array_size;
+#if __WORDSIZE == 64
+    uint8_t _pad1[4];
+#endif
 
     uint32_t (*TenantGetId)(const void *, const Packet *p);
 
@@ -1339,6 +1347,9 @@ typedef struct DetectEngineThreadCtx_ {
     /* highest slot index written this run, -1 if none; the per-run
      * clear only walks up to it */
     int32_t byte_values_max;
+#if __WORDSIZE == 64
+    uint8_t _pad2[4];
+#endif
 
     SigJsonContent *json_content;
     uint8_t json_content_capacity;
@@ -1359,25 +1370,47 @@ typedef struct DetectEngineThreadCtx_ {
 #endif
     /** id for firewall discarded alerts counter */
     uint16_t counter_firewall_discarded_alerts;
+#if !defined(PROFILING) && __WORDSIZE == 64
+    uint8_t _pad3[4];
+#endif
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    uint64_t fuzzed_pcre_len;
+#endif
 
     struct {
         InspectionBuffer *buffers;
+        /** same list ids, for engines inspected in the other direction than
+         *  the pass: their getters must not touch the contents cached for
+         *  the pass, as refetching is not idempotent for streaming getters */
+        InspectionBuffer *xdir_buffers;
         uint32_t buffers_size;          /**< in number of elements */
         uint32_t to_clear_idx;
         uint32_t *to_clear_queue;
+        uint32_t xdir_to_clear_idx;
+        uint32_t *xdir_to_clear_queue;
+        bool use_xdir; /**< the buffer getters use ::xdir_buffers */
     } inspect;
 
     struct {
         /** inspection buffers for more complex case. As we can inspect multiple
          *  buffers in parallel, we need this extra wrapper struct */
         InspectionBufferMultipleForList *buffers;
+        /** same list ids, for engines inspected in the other direction than
+         *  the pass: their getters must not touch the contents cached for
+         *  the pass, as refetching is not idempotent for streaming getters */
+        InspectionBufferMultipleForList *xdir_buffers;
         uint32_t buffers_size;                      /**< in number of elements */
         uint32_t to_clear_idx;
         uint32_t *to_clear_queue;
+        uint32_t xdir_to_clear_idx;
+        uint32_t *xdir_to_clear_queue;
     } multi_inspect;
 
     /* true if tx_id is set */
     bool tx_id_set;
+#if __WORDSIZE == 64
+    uint8_t _pad4[7];
+#endif
     /** ID of the transaction currently being inspected. */
     uint64_t tx_id;
     /** Transaction data of the transaction currently being inspected, as the
@@ -1407,6 +1440,9 @@ typedef struct DetectEngineThreadCtx_ {
 
     RuleMatchCandidateTx *tx_candidates;
     uint32_t tx_candidates_size;
+#if __WORDSIZE == 64
+    uint8_t _pad5[4];
+#endif
 
     MpmThreadCtx mtc; /**< thread ctx for the mpm */
     /* work queue for post-rule matching affecting prefilter */
@@ -1461,6 +1497,9 @@ typedef struct DetectEngineThreadCtx_ {
 
     /** stats id for luaxform memory limit errors */
     uint16_t lua_transform_memory_limit_errors;
+#if __WORDSIZE == 64
+    uint8_t _pad6[6];
+#endif
 
 #ifdef DEBUG
     uint64_t pkt_stream_add_cnt;
@@ -1731,8 +1770,8 @@ typedef struct SigGroupHead_ {
 #define SIGMATCH_IPONLY_COMPAT          BIT_U16(1)
 /** sigmatch is compatible with a decode event only rule */
 #define SIGMATCH_DEONLY_COMPAT          BIT_U16(2)
-
-// vacancy
+/** keyword cannot be used in firewall rules */
+#define SIGMATCH_BAN_FIREWALL_RULE BIT_U16(3)
 
 /** sigmatch may have options, so the parser should be ready to
  *  deal with both cases */
@@ -1762,6 +1801,8 @@ typedef struct SigGroupHead_ {
 #define SIGMATCH_SUPPORT_DIR BIT_U16(13)
 /** keyword cannot be used in td rules with firewall mode */
 #define SIGMATCH_BAN_TD_FIREWALL_MODE BIT_U16(14)
+/** keyword is only supported in firewall rules with accept:flow */
+#define SIGMATCH_FIREWALL_ACCEPT_FLOW_ONLY BIT_U16(15)
 
 enum DetectEngineTenantSelectors
 {

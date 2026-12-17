@@ -314,18 +314,116 @@ void StreamTcpStreamCleanup(TcpStream *stream)
     }
 }
 
-static void StreamTcp3wsFreeQueue(TcpSession *ssn)
+/* Free the handshake candidates. Any urgent state in the list stays: these
+ * nodes are what the transition from SYN_SENT/SYN_RECV to ESTABLISHED drops,
+ * and the hole list has to outlive that to map the data after it. */
+void StreamTcp3whsFreeCandidates(TcpSession *ssn)
 {
-    TcpStateQueue *q, *q_next;
-    q = ssn->queue;
-    while (q != NULL) {
-        q_next = q->next;
+    TcpExceptionState **pp = &ssn->exception;
+    while (*pp != NULL) {
+        TcpExceptionState *q = *pp;
+        if (q->type != TCP_EXCEPTION_HANDSHAKE) {
+            pp = &q->next;
+            continue;
+        }
+        *pp = q->next;
         SCFree(q);
-        q = q_next;
-        StreamTcpDecrMemuse((uint64_t)sizeof(TcpStateQueue));
+        StreamTcpDecrMemuse((uint64_t)sizeof(TcpExceptionState));
+        ssn->hs_count--;
     }
-    ssn->queue = NULL;
-    ssn->queue_len = 0;
+}
+
+/* Free everything the exception list holds, the session going away. */
+static void StreamTcpExceptionFreeAll(TcpSession *ssn)
+{
+    TcpExceptionState *q = ssn->exception;
+    while (q != NULL) {
+        TcpExceptionState *next = q->next;
+        if (q->urg != NULL) {
+            if (q->urg->seq != NULL) {
+                StreamTcpDecrMemuse((uint64_t)q->urg->alloc * sizeof(uint32_t));
+                SCFree(q->urg->seq);
+            }
+            StreamTcpDecrMemuse(sizeof(TcpUrgHoles));
+            SCFree(q->urg);
+        }
+        SCFree(q);
+        StreamTcpDecrMemuse((uint64_t)sizeof(TcpExceptionState));
+        q = next;
+    }
+    ssn->exception = NULL;
+    ssn->hs_count = 0;
+}
+
+/* A flow whose direction gets reversed swaps the contents of ssn->server and
+ * ssn->client, and with them the data each direction carries. The urgent totals
+ * and the hole nodes are keyed by that direction, so they have to follow. */
+void StreamTcpUrgSessionSwapped(TcpSession *ssn)
+{
+    SWAP_VARS(uint16_t, ssn->urg_offset_ts, ssn->urg_offset_tc);
+
+    for (TcpExceptionState *q = ssn->exception; q != NULL; q = q->next) {
+        if (q->type != TCP_EXCEPTION_URGENT)
+            continue;
+        q->direction = q->direction == STREAM_TOSERVER ? STREAM_TOCLIENT : STREAM_TOSERVER;
+    }
+}
+
+/* A stream moved to another ISN: its urgent holes and shift are in the old
+ * sequence space and would misplace the data that follows. */
+static void StreamTcpUrgRebase(TcpSession *ssn, uint8_t direction)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
+    if (h != NULL) {
+        h->holes = 0;
+        h->pending = 0;
+    }
+    if (direction == STREAM_TOSERVER)
+        ssn->urg_offset_ts = 0;
+    else
+        ssn->urg_offset_tc = 0;
+}
+
+/* "no handshake candidate" is not "list empty", since urgent nodes live in the
+ * same list. Urgent nodes are kept at the tail, so the head tells us. */
+static inline bool StreamTcp3whsQueueEmpty(const TcpSession *ssn)
+{
+    return ssn->exception == NULL || ssn->exception->type != TCP_EXCEPTION_HANDSHAKE;
+}
+
+TcpUrgHoles *StreamTcpUrgStateGet(TcpSession *ssn, uint8_t direction, bool create)
+{
+    TcpExceptionState **pp = &ssn->exception;
+    while (*pp != NULL) {
+        TcpExceptionState *q = *pp;
+        if (q->type == TCP_EXCEPTION_URGENT && q->direction == direction)
+            return q->urg;
+        pp = &q->next;
+    }
+    if (!create)
+        return NULL;
+    if (StreamTcpCheckMemcap(sizeof(TcpExceptionState) + sizeof(TcpUrgHoles)) == 0)
+        return NULL;
+
+    TcpExceptionState *q = SCCalloc(1, sizeof(*q));
+    if (unlikely(q == NULL))
+        return NULL;
+    StreamTcpIncrMemuse((uint64_t)sizeof(TcpExceptionState));
+    q->type = TCP_EXCEPTION_URGENT;
+    q->direction = direction;
+    q->urg = SCCalloc(1, sizeof(TcpUrgHoles));
+    if (unlikely(q->urg == NULL)) {
+        SCFree(q);
+        StreamTcpDecrMemuse((uint64_t)sizeof(TcpExceptionState));
+        return NULL;
+    }
+    StreamTcpIncrMemuse(sizeof(TcpUrgHoles));
+
+    /* append: handshake nodes stay in front so the head keeps meaning 3WHS */
+    while (*pp != NULL)
+        pp = &(*pp)->next;
+    *pp = q;
+    return q->urg;
 }
 
 /**
@@ -341,7 +439,7 @@ void StreamTcpSessionCleanup(TcpSession *ssn)
 
     StreamTcpStreamCleanup(&ssn->client);
     StreamTcpStreamCleanup(&ssn->server);
-    StreamTcp3wsFreeQueue(ssn);
+    StreamTcpExceptionFreeAll(ssn);
 
     SCReturn;
 }
@@ -982,6 +1080,9 @@ static TcpSession *StreamTcpNewSession(ThreadVars *tv, StreamTcpThread *stt, Pac
         StreamingBuffer x = STREAMING_BUFFER_INITIALIZER;
         ssn->client.sb = x;
         ssn->server.sb = x;
+        /* the main region is a region, so a flow that never splits reports 1 */
+        ssn->max_regions.client = 1;
+        ssn->max_regions.server = 1;
 
         if (PKT_IS_TOSERVER(p)) {
             ssn->client.tcp_flags = tcph->th_flags;
@@ -995,18 +1096,12 @@ static TcpSession *StreamTcpNewSession(ThreadVars *tv, StreamTcpThread *stt, Pac
     return ssn;
 }
 
-static void StreamTcpPacketSetState(Packet *p, TcpSession *ssn,
-                                           uint8_t state)
+/* Reflect the TCP state in the flow. Shared by StreamTcpPacketSetState() and the
+ * post-RST resume path, which cannot call SetState: that would store TCP_CLOSED
+ * as the previous state. */
+static void StreamTcpFlowStateUpdate(Packet *p, TcpSession *ssn)
 {
-    if (state == ssn->state || PKT_IS_PSEUDOPKT(p))
-        return;
-
-    ssn->pstate = ssn->state;
-    ssn->state = state;
-    STREAM_PKT_FLAG_SET(p, STREAM_PKT_FLAG_STATE_UPDATE);
-
-    /* update the flow state */
-    switch(ssn->state) {
+    switch (ssn->state) {
         case TCP_ESTABLISHED:
         case TCP_FIN_WAIT1:
         case TCP_FIN_WAIT2:
@@ -1019,7 +1114,32 @@ static void StreamTcpPacketSetState(Packet *p, TcpSession *ssn,
         case TCP_CLOSED:
             FlowUpdateState(p->flow, FLOW_STATE_CLOSED);
             break;
+        default:
+            break;
     }
+}
+
+static void StreamTcpPacketSetState(Packet *p, TcpSession *ssn, uint8_t state)
+{
+    if (state == ssn->state || PKT_IS_PSEUDOPKT(p))
+        return;
+
+    ssn->pstate = ssn->state;
+    ssn->state = state;
+    STREAM_PKT_FLAG_SET(p, STREAM_PKT_FLAG_STATE_UPDATE);
+
+    StreamTcpFlowStateUpdate(p, ssn);
+}
+
+/** \brief record the FIN \a p carries for \a stream: the linux RST check uses it */
+static void StreamTcpStreamSetFin(TcpStream *stream, const Packet *p)
+{
+    const uint32_t seq = TCP_GET_RAW_SEQ(PacketGetTCP(p));
+    /* a FIN behind a hole is held by the receiver, not consumed */
+    if (stream->fin_seen || SEQ_GT(seq, stream->next_seq))
+        return;
+    stream->fin_seq = seq + p->payload_len;
+    stream->fin_seen = true;
 }
 
 /**
@@ -1148,6 +1268,15 @@ static inline bool StreamTcpBaseSeqBoundsAck(const TcpStream *stream)
 static inline void StreamTcpCloseSsnWithReset(Packet *p, TcpSession *ssn)
 {
     ssn->flags |= STREAMTCP_FLAG_CLOSED_BY_RST;
+    /* Mark the stream that received the RST as reset. This is what lets
+     * StreamTcpPacketStateClosed() resume processing from ssn->pstate and
+     * StreamTcpPacketCheckPostRst() raise stream.suspected_rst_inject if the
+     * peer that sent the RST keeps talking. It has to happen for every state
+     * that closes on a RST, not just SYN_SENT: an endpoint that ignores a
+     * spoofed RST would otherwise silently end inspection of the session. */
+    TcpStream *receiver_stream = PKT_IS_TOSERVER(p) ? &ssn->server : &ssn->client;
+    receiver_stream->flags |= STREAMTCP_STREAM_FLAG_RST_RECV;
+    ssn->flags &= ~STREAMTCP_FLAG_RST_INJECT_ALERTED;
     StreamTcpPacketSetState(p, ssn, TCP_CLOSED);
     SCLogDebug("ssn %p: (state: %s) Reset received and state changed to "
             "TCP_CLOSED", ssn, StreamTcpStateAsString(ssn->state));
@@ -1206,6 +1335,16 @@ static int StreamTcpPacketIsRetransmission(TcpStream *stream, Packet *p)
     SCReturnInt(0);
 }
 
+static void StreamTcpAsymmetricSessionsIncr(ThreadVars *tv, StreamTcpThread *stt, TcpSession *ssn)
+{
+    /* We want to track asymmetric traffic session stats regardless of
+     * enabling the setting */
+    if ((ssn->flags & STREAMTCP_FLAG_ASYMMETRIC) == 0) {
+        StatsIncr(tv, stt->counter_tcp_asymmetric_sessions);
+        ssn->flags |= STREAMTCP_FLAG_ASYMMETRIC;
+    }
+}
+
 /**
  *  \internal
  *  \brief  Function to handle the TCP_CLOSED or NONE state. The function handles
@@ -1233,7 +1372,8 @@ static int StreamTcpPacketStateNone(
         ExceptionPolicyApply(p, stream_config.midstream_policy, PKT_DROP_REASON_STREAM_MIDSTREAM);
         StreamTcpMidstreamExceptionPolicyStatsIncr(tv, stt, stream_config.midstream_policy);
 
-        if (!stream_config.midstream || p->payload_len == 0) {
+        /* an endpoint drops an ACK-less FIN, so it cannot name the session */
+        if (!stream_config.midstream || p->payload_len == 0 || !(tcph->th_flags & TH_ACK)) {
             StreamTcpSetEvent(p, STREAM_FIN_BUT_NO_SESSION);
             SCLogDebug("FIN packet received, no session setup");
             return -1;
@@ -1268,6 +1408,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /** window scaling for midstream pickups, we can't do much other
          *  than assume that it's set to the max value: 14 */
@@ -1368,6 +1509,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /* sequence number & window */
         ssn->server.isn = TCP_GET_RAW_SEQ(tcph);
@@ -1537,6 +1679,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /** window scaling for midstream pickups, we can't do much other
          *  than assume that it's set to the max value: 14 */
@@ -1601,9 +1744,9 @@ static int StreamTcpPacketStateNone(
 }
 
 /** \internal
- *  \brief Setup TcpStateQueue based on SYN/ACK packet
+ *  \brief Setup TcpExceptionState based on SYN/ACK packet
  */
-static inline void StreamTcp3whsSynAckToStateQueue(Packet *p, TcpStateQueue *q)
+static inline void StreamTcp3whsSynAckToNode(Packet *p, TcpExceptionState *q)
 {
     const TCPHdr *tcph = PacketGetTCP(p);
     q->flags = 0;
@@ -1628,84 +1771,143 @@ static inline void StreamTcp3whsSynAckToStateQueue(Packet *p, TcpStateQueue *q)
 }
 
 /** \internal
- *  \brief Find the Queued SYN/ACK that is the same as this SYN/ACK
- *  \retval q or NULL */
-static TcpStateQueue *StreamTcp3whsFindSynAckBySynAck(TcpSession *ssn, Packet *p)
+ *  \brief take the oldest element in the list and replace it with the new data
+ */
+static void AddAndRotate(TcpSession *ssn, TcpExceptionState *tail, TcpExceptionState *search)
 {
-    TcpStateQueue *q = ssn->queue;
-    TcpStateQueue search;
+    TcpExceptionState *old_head = ssn->exception;
+    /* the urgent nodes hang behind the handshake ones; the rotation only
+     * reorders handshake nodes, so keep that run attached. */
+    TcpExceptionState *urg = tail->next;
 
-    StreamTcp3whsSynAckToStateQueue(p, &search);
+    if (tail == old_head) {
+        /* single-element list: overwrite in place */
+        *old_head = *search;
+        old_head->next = urg;
+        return;
+    }
+
+    /* multi-element list: pop head, append after tail, reuse as new tail */
+    ssn->exception = old_head->next;
+    tail->next = old_head;
+
+    *old_head = *search;
+    old_head->next = urg;
+}
+
+/** \internal
+ *  \brief Find the Queued SYN/ACK that is the same as this SYN/ACK
+ *  \param[out] ret_tail if no match is found, receives the last handshake node in
+ *             the list, so the caller can rotate it. May be NULL.
+ *  \retval q or NULL */
+static TcpExceptionState *StreamTcp3whsFindSynAckBySynAck(
+        TcpSession *ssn, Packet *p, TcpExceptionState **ret_tail)
+{
+    TcpExceptionState *q = ssn->exception;
+    TcpExceptionState *last = NULL;
+    TcpExceptionState search;
+
+    StreamTcp3whsSynAckToNode(p, &search);
 
     while (q != NULL) {
-        if (search.flags == q->flags &&
-            search.wscale == q->wscale &&
-            search.win == q->win &&
-            search.seq == q->seq &&
-            search.ack == q->ack &&
-            search.ts == q->ts) {
+        if (q->type == TCP_EXCEPTION_HANDSHAKE && search.flags == q->flags &&
+                search.wscale == q->wscale && search.win == q->win && search.seq == q->seq &&
+                search.ack == q->ack && search.ts == q->ts) {
             return q;
         }
 
+        if (q->type == TCP_EXCEPTION_HANDSHAKE)
+            last = q;
         q = q->next;
     }
+
+    if (ret_tail)
+        *ret_tail = last;
 
     return q;
 }
 
+/** \internal
+ *  \brief queue a SYN/ACK with a new state
+ *
+ *  The queue is bounded by \a stream.max-synack-queued. On a full queue the
+ *  oldest candidate is evicted and the flood event is raised.
+ *  \retval 0 the state is in the queue
+ *  \retval -1 the state could not be queued */
 static int StreamTcp3whsQueueSynAck(TcpSession *ssn, Packet *p)
 {
+    TcpExceptionState *tail = NULL;
+
     /* first see if this is already in our list */
-    if (StreamTcp3whsFindSynAckBySynAck(ssn, p) != NULL)
+    if (StreamTcp3whsFindSynAckBySynAck(ssn, p, &tail) != NULL)
         return 0;
 
-    if (ssn->queue_len == stream_config.max_synack_queued) {
-        SCLogDebug("ssn %p: =~ SYN/ACK queue limit reached", ssn);
+    if (ssn->hs_count == stream_config.max_synack_queued) {
+        SCLogDebug("ssn %p: =~ SYN/ACK queue limit reached, rotate", ssn);
         StreamTcpSetEvent(p, STREAM_3WHS_SYNACK_FLOOD);
-        return -1;
+        ssn->flags |= STREAMTCP_FLAG_SYNACK_NOT_QUEUED;
+
+        if (tail == NULL)
+            return -1;
+
+        TcpExceptionState search;
+        memset(&search, 0, sizeof(search));
+        StreamTcp3whsSynAckToNode(p, &search);
+        AddAndRotate(ssn, tail, &search);
+        return 0;
     }
 
-    if (StreamTcpCheckMemcap((uint32_t)sizeof(TcpStateQueue)) == 0) {
+    if (StreamTcpCheckMemcap((uint32_t)sizeof(TcpExceptionState)) == 0) {
         SCLogDebug("ssn %p: =~ SYN/ACK queue failed: stream memcap reached", ssn);
+        ssn->flags |= STREAMTCP_FLAG_SYNACK_NOT_QUEUED;
         return -1;
     }
 
-    TcpStateQueue *q = SCCalloc(1, sizeof(*q));
+    TcpExceptionState *q = SCCalloc(1, sizeof(*q));
     if (unlikely(q == NULL)) {
         SCLogDebug("ssn %p: =~ SYN/ACK queue failed: alloc failed", ssn);
+        ssn->flags |= STREAMTCP_FLAG_SYNACK_NOT_QUEUED;
         return -1;
     }
-    StreamTcpIncrMemuse((uint64_t)sizeof(TcpStateQueue));
+    StreamTcpIncrMemuse((uint64_t)sizeof(TcpExceptionState));
 
-    StreamTcp3whsSynAckToStateQueue(p, q);
+    StreamTcp3whsSynAckToNode(p, q);
 
-    /* put in list */
-    q->next = ssn->queue;
-    ssn->queue = q;
-    ssn->queue_len++;
+    /* append after the last candidate, as StreamTcp3whsStoreSyn does: the head
+     * is then the oldest entry, which is what AddAndRotate() evicts */
+    if (tail != NULL) {
+        q->next = tail->next; /* keep the urgent run behind the candidates */
+        tail->next = q;
+    } else {
+        q->next = ssn->exception;
+        ssn->exception = q;
+    }
+    ssn->hs_count++;
     return 0;
 }
 
 /** \internal
  *  \brief Find the Queued SYN/ACK that goes with this ACK
+ *
+ *  Candidates are stored oldest first; the last match is the newest one.
  *  \retval q or NULL */
-static TcpStateQueue *StreamTcp3whsFindSynAckByAck(TcpSession *ssn, Packet *p)
+static TcpExceptionState *StreamTcp3whsFindSynAckByAck(TcpSession *ssn, Packet *p)
 {
     const TCPHdr *tcph = PacketGetTCP(p);
     const uint32_t ack = TCP_GET_RAW_SEQ(tcph);
     const uint32_t seq = TCP_GET_RAW_ACK(tcph) - 1;
-    TcpStateQueue *q = ssn->queue;
+    TcpExceptionState *q = ssn->exception;
+    TcpExceptionState *found = NULL;
 
     while (q != NULL) {
-        if (seq == q->seq &&
-            ack == q->ack) {
-            return q;
+        if (q->type == TCP_EXCEPTION_HANDSHAKE && seq == q->seq && ack == q->ack) {
+            found = q;
         }
 
         q = q->next;
     }
 
-    return NULL;
+    return found;
 }
 
 /** \internal
@@ -1719,14 +1921,14 @@ static TcpStateQueue *StreamTcp3whsFindSynAckByAck(TcpSession *ssn, Packet *p)
  *  \param q queued state if used, NULL otherwise
  *
  *  To make sure all SYN/ACK based state updates are in one place,
- *  this function can updated based on Packet or TcpStateQueue, where
+ *  this function can updated based on Packet or TcpExceptionState, where
  *  the latter takes precedence.
  */
-static void StreamTcp3whsSynAckUpdate(TcpSession *ssn, Packet *p, TcpStateQueue *q)
+static void StreamTcp3whsSynAckUpdate(TcpSession *ssn, Packet *p, TcpExceptionState *q)
 {
-    TcpStateQueue update;
+    TcpExceptionState update;
     if (likely(q == NULL)) {
-        StreamTcp3whsSynAckToStateQueue(p, &update);
+        StreamTcp3whsSynAckToNode(p, &update);
         q = &update;
     }
 
@@ -1736,6 +1938,8 @@ static void StreamTcp3whsSynAckUpdate(TcpSession *ssn, Packet *p, TcpStateQueue 
         SCLogDebug("ssn %p: =~ ssn state is now TCP_SYN_RECV", ssn);
     }
     /* sequence number & window */
+    if (ssn->server.isn != q->seq)
+        StreamTcpUrgRebase(ssn, STREAM_TOCLIENT);
     ssn->server.isn = q->seq;
     STREAMTCP_SET_RA_BASE_SEQ(&ssn->server, ssn->server.isn);
     ssn->server.next_seq = ssn->server.isn + 1;
@@ -1806,6 +2010,50 @@ static void StreamTcp3whsSynAckUpdate(TcpSession *ssn, Packet *p, TcpStateQueue 
 }
 
 /** \internal
+ *  \brief complete the 3WHS from a client ACK whose SYN/ACK the queue did not keep
+ *
+ *  IDS only: inline, the ACK is dropped and the server's SYN/ACK retransmission
+ *  re-enters the queue. The ACK alone names the ISN, so a forged one is taken too.
+ *  \retval true if the session was updated */
+static bool StreamTcp3whsRecoverUnqueuedSynAck(TcpSession *ssn, Packet *p)
+{
+    if (StreamTcpInlineMode() || !(ssn->flags & STREAMTCP_FLAG_SYNACK_NOT_QUEUED) ||
+            !PKT_IS_TOSERVER(p))
+        return false;
+
+    const TCPHdr *tcph = PacketGetTCP(p);
+    const uint32_t ack = TCP_GET_RAW_ACK(tcph);
+    if (!SEQ_EQ(TCP_GET_RAW_SEQ(tcph), ssn->client.next_seq) || SEQ_EQ(ack, ssn->server.next_seq))
+        return false;
+
+    /* the session holds the options of a SYN/ACK the client did not accept: take
+     * the TSval its ACK echoes, and the widest window and scale the one it did
+     * accept can have had */
+    TcpExceptionState update;
+    memset(&update, 0, sizeof(update));
+    update.type = TCP_EXCEPTION_HANDSHAKE;
+    update.seq = ack - 1;
+    update.ack = ssn->client.last_ack;
+    update.win = UINT16_MAX;
+    if (ssn->flags & STREAMTCP_FLAG_SERVER_WSCALE) {
+        update.flags |= STREAMTCP_QUEUE_FLAG_WS;
+        update.wscale = TCP_WSCALE_MAX;
+    }
+    if (ssn->flags & STREAMTCP_FLAG_CLIENT_SACKOK)
+        update.flags |= STREAMTCP_QUEUE_FLAG_SACK;
+    if (TCP_HAS_TS(p)) {
+        update.flags |= STREAMTCP_QUEUE_FLAG_TS;
+        update.ts = TCP_GET_TSECR(p);
+        update.pkt_ts = (uint32_t)SCTIME_SECS(p->ts);
+    }
+
+    ssn->flags |= STREAMTCP_FLAG_DETECTION_EVASION_ATTEMPT;
+    StreamTcpSetEvent(p, STREAM_3WHS_RIGHT_SEQ_WRONG_ACK_EVASION);
+    StreamTcp3whsSynAckUpdate(ssn, p, &update);
+    return true;
+}
+
+/** \internal
  *  \brief detect timestamp anomalies when processing responses to the
  *         SYN packet.
  *  \retval true packet is ok
@@ -1838,10 +2086,11 @@ static inline bool StateSynSentValidateTimestamp(TcpSession *ssn, Packet *p)
     return true;
 }
 
-static void TcpStateQueueInitFromSsnSyn(const TcpSession *ssn, TcpStateQueue *q)
+static void TcpExceptionStateInitFromSsnSyn(const TcpSession *ssn, TcpExceptionState *q)
 {
     DEBUG_VALIDATE_BUG_ON(ssn->state != TCP_SYN_SENT); // TODO
     memset(q, 0, sizeof(*q));
+    q->type = TCP_EXCEPTION_HANDSHAKE;
 
     q->seq = ssn->client.isn;
     /* SYN won't use wscale yet. So window should be limited to 16 bits. */
@@ -1866,7 +2115,7 @@ static void TcpStateQueueInitFromSsnSyn(const TcpSession *ssn, TcpStateQueue *q)
             BOOL2STR(q->flags & STREAMTCP_QUEUE_FLAG_TS), q->ts);
 }
 
-static void TcpStateQueueInitFromPktSyn(const Packet *p, TcpStateQueue *q)
+static void TcpExceptionStateInitFromPktSyn(const Packet *p, TcpExceptionState *q)
 {
 #if defined(DEBUG_VALIDATION) || defined(DEBUG)
     const TcpSession *ssn = p->flow->protoctx;
@@ -1897,7 +2146,7 @@ static void TcpStateQueueInitFromPktSyn(const Packet *p, TcpStateQueue *q)
 #endif
 }
 
-static void TcpStateQueueInitFromPktSynAck(const Packet *p, TcpStateQueue *q)
+static void TcpExceptionStateInitFromPktSynAck(const Packet *p, TcpExceptionState *q)
 {
 #if defined(DEBUG_VALIDATION) || defined(DEBUG)
     const TcpSession *ssn = p->flow->protoctx;
@@ -1936,14 +2185,18 @@ static void TcpStateQueueInitFromPktSynAck(const Packet *p, TcpStateQueue *q)
  *  \note When `ignore_ts`, the following is accepted: SYN w/o TS, SYN/ACK with TS.
  *  \note When `ignore_ts` is set, `s` corresponds to the SYN/ACK packet and the
  *  queue holds the stored SYN packets. */
-static const TcpStateQueue *StreamTcp3whsFindSyn(
-        const TcpSession *ssn, TcpStateQueue *s, TcpStateQueue **ret_tail, const bool ignore_ts)
+static const TcpExceptionState *StreamTcp3whsFindSyn(const TcpSession *ssn, TcpExceptionState *s,
+        TcpExceptionState **ret_tail, const bool ignore_ts)
 {
     SCLogDebug("ssn %p: search state:%p, isn:%u/win:%u/has_ts:%s/tsval:%u", ssn, s, s->seq, s->win,
             BOOL2STR(s->flags & STREAMTCP_QUEUE_FLAG_TS), s->ts);
 
-    TcpStateQueue *last = NULL;
-    for (TcpStateQueue *q = ssn->queue; q != NULL; q = q->next) {
+    TcpExceptionState *last = NULL;
+    for (TcpExceptionState *q = ssn->exception; q != NULL; q = q->next) {
+        if (q->type != TCP_EXCEPTION_HANDSHAKE) {
+            /* urgent hole state shares the list; it is not a candidate */
+            continue;
+        }
         SCLogDebug("ssn %p: queue state:%p, isn:%u/win:%u/has_ts:%s/tsval:%u (last:%s)", ssn, q,
                 q->seq, q->win, BOOL2STR(q->flags & STREAMTCP_QUEUE_FLAG_TS), q->ts,
                 BOOL2STR(q->next == NULL));
@@ -1964,39 +2217,17 @@ static const TcpStateQueue *StreamTcp3whsFindSyn(
     return NULL;
 }
 
-/** \internal
- *  \brief take oldest element in the list and replace it with the new data
- */
-static void AddAndRotate(TcpSession *ssn, TcpStateQueue *tail, TcpStateQueue *search)
-{
-    TcpStateQueue *old_head = ssn->queue;
-
-    if (tail == old_head) {
-        /* single-element list: overwrite in place */
-        *old_head = *search;
-        old_head->next = NULL;
-        return;
-    }
-
-    /* multi-element list: pop head, append after tail, reuse as new tail */
-    ssn->queue = old_head->next;
-    tail->next = old_head;
-
-    *old_head = *search;
-    old_head->next = NULL;
-}
-
 static int StreamTcp3whsStoreSyn(TcpSession *ssn, Packet *p)
 {
-    TcpStateQueue search;
-    TcpStateQueueInitFromSsnSyn(ssn, &search);
-    TcpStateQueue *tail = NULL;
+    TcpExceptionState search;
+    TcpExceptionStateInitFromSsnSyn(ssn, &search);
+    TcpExceptionState *tail = NULL;
 
     /* first see if this is already in our list */
-    if (ssn->queue != NULL && StreamTcp3whsFindSyn(ssn, &search, &tail, false) != NULL)
+    if (!StreamTcp3whsQueueEmpty(ssn) && StreamTcp3whsFindSyn(ssn, &search, &tail, false) != NULL)
         return 0;
 
-    if (ssn->queue != NULL && ssn->queue_len == stream_config.max_syn_queued) {
+    if (!StreamTcp3whsQueueEmpty(ssn) && ssn->hs_count == stream_config.max_syn_queued) {
         SCLogDebug("%" PRIu64 ": ssn %p: =~ SYN queue limit reached, rotate", p->pcap_cnt, ssn);
         StreamTcpSetEvent(p, STREAM_3WHS_SYN_FLOOD);
 
@@ -2005,33 +2236,35 @@ static int StreamTcp3whsStoreSyn(TcpSession *ssn, Packet *p)
         return 0;
     }
 
-    if (StreamTcpCheckMemcap((uint32_t)sizeof(TcpStateQueue)) == 0) {
+    if (StreamTcpCheckMemcap((uint32_t)sizeof(TcpExceptionState)) == 0) {
         SCLogDebug("ssn %p: =~ SYN queue failed: stream memcap reached", ssn);
         return -1;
     }
 
-    TcpStateQueue *q = SCCalloc(1, sizeof(*q));
+    TcpExceptionState *q = SCCalloc(1, sizeof(*q));
     if (unlikely(q == NULL)) {
         SCLogDebug("ssn %p: =~ SYN queue failed: alloc failed", ssn);
         return -1;
     }
-    StreamTcpIncrMemuse((uint64_t)sizeof(TcpStateQueue));
+    StreamTcpIncrMemuse((uint64_t)sizeof(TcpExceptionState));
 
     *q = search;
     /* put in list */
     if (tail) {
+        q->next = tail->next; /* keep the urgent run behind the candidates */
         tail->next = q;
     } else {
-        DEBUG_VALIDATE_BUG_ON(ssn->queue != NULL);
-        ssn->queue = q;
+        DEBUG_VALIDATE_BUG_ON(!StreamTcp3whsQueueEmpty(ssn));
+        q->next = ssn->exception;
+        ssn->exception = q;
     }
-    ssn->queue_len++;
+    ssn->hs_count++;
     SCLogDebug("%" PRIu64 ": ssn %p: =~ SYN with SEQ %u added (queue_len %u)", p->pcap_cnt, ssn,
-            q->seq, ssn->queue_len);
+            q->seq, ssn->hs_count);
     return 0;
 }
 
-static inline void StreamTcp3whsStoreSynApplyToSsn(TcpSession *ssn, const TcpStateQueue *q)
+static inline void StreamTcp3whsStoreSynApplyToSsn(TcpSession *ssn, const TcpExceptionState *q)
 {
     if (q->flags & STREAMTCP_QUEUE_FLAG_TS) {
         ssn->client.last_pkt_ts = q->pkt_ts;
@@ -2053,6 +2286,8 @@ static inline void StreamTcp3whsStoreSynApplyToSsn(TcpSession *ssn, const TcpSta
     } else {
         ssn->flags &= ~STREAMTCP_FLAG_CLIENT_SACKOK;
     }
+    if (ssn->client.isn != q->seq)
+        StreamTcpUrgRebase(ssn, STREAM_TOSERVER);
     ssn->client.isn = q->seq;
     ssn->client.base_seq = ssn->client.next_seq = ssn->client.isn + 1;
     SCLogDebug("ssn: %p client.isn updated to %u", ssn, ssn->client.isn);
@@ -2075,15 +2310,15 @@ static inline bool StateSynSentCheckSynAck3Whs(TcpSession *ssn, Packet *p, const
     }
 
     /* check the queued syns */
-    if (ssn->queue == NULL) {
+    if (StreamTcp3whsQueueEmpty(ssn)) {
         goto failure;
     }
 
-    TcpStateQueue search;
-    TcpStateQueueInitFromPktSynAck(p, &search);
+    TcpExceptionState search;
+    TcpExceptionStateInitFromPktSynAck(p, &search);
     SCLogDebug("%" PRIu64 ": ssn %p: SYN/ACK looking for SEQ %u", p->pcap_cnt, ssn, search.seq);
 
-    const TcpStateQueue *q =
+    const TcpExceptionState *q =
             StreamTcp3whsFindSyn(ssn, &search, NULL, stream_config.liberal_timestamps);
     if (q == NULL) {
         SCLogDebug("not found: mismatch");
@@ -2125,15 +2360,15 @@ static inline bool StateSynSentCheckSynAckTFO(TcpSession *ssn, Packet *p, const 
         ssn->flags |= STREAMTCP_FLAG_TFO_DATA_IGNORED;
     } else {
         /* check the queued syns */
-        if (ssn->queue == NULL) {
+        if (StreamTcp3whsQueueEmpty(ssn)) {
             goto failure;
         }
 
-        TcpStateQueue search;
-        TcpStateQueueInitFromPktSynAck(p, &search);
+        TcpExceptionState search;
+        TcpExceptionStateInitFromPktSynAck(p, &search);
         SCLogDebug("%" PRIu64 ": ssn %p: SYN/ACK looking for SEQ %u", p->pcap_cnt, ssn, search.seq);
 
-        const TcpStateQueue *q =
+        const TcpExceptionState *q =
                 StreamTcp3whsFindSyn(ssn, &search, NULL, stream_config.liberal_timestamps);
         if (q == NULL) {
             SCLogDebug("not found: mismatch");
@@ -2206,8 +2441,8 @@ static int StreamTcpPacketStateSynSent(
                 return -1;
             }
         }
-        /* clear ssn->queue on state change: TcpSession can be reused by SYN/ACK */
-        StreamTcp3wsFreeQueue(ssn);
+        /* clear handshake candidates on state change: TcpSession can be reused by SYN/ACK */
+        StreamTcp3whsFreeCandidates(ssn);
 
         StreamTcp3whsSynAckUpdate(ssn, p, /* no queue override */NULL);
         SCLogDebug("%" PRIu64 ": ssn %p: SYN/ACK on SYN_SENT state: accepted", p->pcap_cnt, ssn);
@@ -2321,16 +2556,12 @@ static int StreamTcpPacketStateSynSent(
             if (SEQ_EQ(TCP_GET_RAW_SEQ(tcph), ssn->client.isn) &&
                     SEQ_EQ(TCP_GET_RAW_WINDOW(tcph), 0) &&
                     SEQ_EQ(TCP_GET_RAW_ACK(tcph), (ssn->client.isn + 1))) {
-                SCLogDebug("ssn->server.flags |= STREAMTCP_STREAM_FLAG_RST_RECV");
-                ssn->server.flags |= STREAMTCP_STREAM_FLAG_RST_RECV;
                 StreamTcpCloseSsnWithReset(p, ssn);
-                StreamTcp3wsFreeQueue(ssn);
+                StreamTcp3whsFreeCandidates(ssn);
             }
         } else {
-            ssn->client.flags |= STREAMTCP_STREAM_FLAG_RST_RECV;
-            SCLogDebug("ssn->client.flags |= STREAMTCP_STREAM_FLAG_RST_RECV");
             StreamTcpCloseSsnWithReset(p, ssn);
-            StreamTcp3wsFreeQueue(ssn);
+            StreamTcp3whsFreeCandidates(ssn);
         }
 
         /* FIN */
@@ -2405,11 +2636,11 @@ static int StreamTcpPacketStateSynSent(
              * to SYN_RECV. We update the ssn to the most recent, as it is most likely
              * to be correct. */
 
-            TcpStateQueue syn_pkt, syn_ssn;
-            TcpStateQueueInitFromPktSyn(p, &syn_pkt);
-            TcpStateQueueInitFromSsnSyn(ssn, &syn_ssn);
+            TcpExceptionState syn_pkt, syn_ssn;
+            TcpExceptionStateInitFromPktSyn(p, &syn_pkt);
+            TcpExceptionStateInitFromSsnSyn(ssn, &syn_ssn);
 
-            if (memcmp(&syn_pkt, &syn_ssn, sizeof(TcpStateQueue)) != 0) {
+            if (memcmp(&syn_pkt, &syn_ssn, sizeof(TcpExceptionState)) != 0) {
                 /* store the old session settings */
                 StreamTcp3whsStoreSyn(ssn, p);
                 SCLogDebug("ssn %p: Retransmitted SYN. Updating ssn from packet %" PRIu64
@@ -2422,8 +2653,13 @@ static int StreamTcpPacketStateSynSent(
         /* Handle the asynchronous stream, when we receive a  SYN packet
            and now instead of receiving a SYN/ACK we receive a ACK from the
            same host, which sent the SYN, this suggests the ASYNC streams.*/
-        if (!stream_config.async_oneside)
+        const bool one_sided = PKT_IS_TOSERVER(p) && ssn->server.tcp_flags == 0;
+        if (!stream_config.async_oneside) {
+            if (one_sided) {
+                StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
+            }
             return 0;
+        }
 
         /* we are in ASYNC (one side) mode now. */
 
@@ -2439,9 +2675,12 @@ static int StreamTcpPacketStateSynSent(
         }
 
         ssn->flags |= STREAMTCP_FLAG_ASYNC;
+        if (one_sided) {
+            StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
+        }
         StreamTcpPacketSetState(p, ssn, TCP_ESTABLISHED);
         SCLogDebug("ssn %p: =~ ssn state is now TCP_ESTABLISHED", ssn);
-        StreamTcp3wsFreeQueue(ssn);
+        StreamTcp3whsFreeCandidates(ssn);
 
         ssn->client.window = TCP_GET_RAW_WINDOW(tcph);
         ssn->client.last_ack = TCP_GET_RAW_SEQ(tcph);
@@ -2614,9 +2853,10 @@ static int StreamTcpPacketStateSynRecv(
         }
 
     } else if (tcph->th_flags & TH_ACK) {
-        if (ssn->queue_len) {
+        TcpExceptionState *q = NULL;
+        if (ssn->hs_count) {
             SCLogDebug("ssn %p: checking ACK against queued SYN/ACKs", ssn);
-            TcpStateQueue *q = StreamTcp3whsFindSynAckByAck(ssn, p);
+            q = StreamTcp3whsFindSynAckByAck(ssn, p);
             if (q != NULL) {
                 SCLogDebug("ssn %p: here we update state against queued SYN/ACK", ssn);
                 StreamTcp3whsSynAckUpdate(ssn, p, /* using queue to update state */q);
@@ -2624,7 +2864,6 @@ static int StreamTcpPacketStateSynRecv(
                 SCLogDebug("ssn %p: none found, now checking ACK against original SYN/ACK (state)", ssn);
             }
         }
-
 
         /* If the timestamp option is enabled for both the streams, then
          * validate the received packet timestamp value against the
@@ -2634,6 +2873,13 @@ static int StreamTcpPacketStateSynRecv(
             if (!(StreamTcpValidateTimestamp(ssn, p))) {
                 return -1;
             }
+        }
+
+        /* after the timestamp check, so a rejected ACK leaves the handshake as it
+         * was. The recovery keeps the negotiated timestamps, so the check does not
+         * depend on it. */
+        if (q == NULL && StreamTcp3whsRecoverUnqueuedSynAck(ssn, p)) {
+            SCLogDebug("ssn %p: state taken from the ACK of an unqueued SYN/ACK", ssn);
         }
 
         if ((ssn->flags & STREAMTCP_FLAG_4WHS) && PKT_IS_TOCLIENT(p)) {
@@ -3449,13 +3695,20 @@ static int StreamTcpPacketStateEstablished(
         if (PKT_IS_TOSERVER(p)) {
             StreamTcpCloseSsnWithReset(p, ssn);
 
-            ssn->server.next_seq = ack;
+            /* Only use the ack value if the ACK flag is set and the value
+             * is valid. A RST without ACK usually has an ack value of 0.
+             * Like for other packets, next_seq is only moved forward, for
+             * the case where we missed the packets being ACK'd. */
+            const bool ack_valid =
+                    (tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->server, p) == 0;
+            if (ack_valid && SEQ_LT(ssn->server.next_seq, ack))
+                ssn->server.next_seq = ack;
             ssn->client.next_seq = seq + p->payload_len;
             SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 "", ssn,
                     ssn->server.next_seq);
             ssn->client.window = window << ssn->client.wscale;
 
-            if ((tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->server, p) == 0)
+            if (ack_valid)
                 StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
 
             StreamTcpUpdateLastAck(ssn, &ssn->client, seq);
@@ -3475,14 +3728,18 @@ static int StreamTcpPacketStateEstablished(
         } else {
             StreamTcpCloseSsnWithReset(p, ssn);
 
+            /* see the comment in the to server case above */
+            const bool ack_valid =
+                    (tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->client, p) == 0;
             ssn->server.next_seq = seq + p->payload_len + 1;
-            ssn->client.next_seq = ack;
+            if (ack_valid && SEQ_LT(ssn->client.next_seq, ack))
+                ssn->client.next_seq = ack;
 
             SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 "", ssn,
                     ssn->server.next_seq);
             ssn->server.window = window << ssn->server.wscale;
 
-            if ((tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->client, p) == 0)
+            if (ack_valid)
                 StreamTcpUpdateLastAck(ssn, &ssn->client, ack);
 
             StreamTcpUpdateLastAck(ssn, &ssn->server, seq);
@@ -3644,6 +3901,14 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
     const uint32_t ack = TCP_GET_RAW_ACK(tcph);
     const uint16_t window = TCP_GET_RAW_WINDOW(tcph);
 
+    /* ACK-less segments are dropped in the synchronized states (RFC 793).
+     * accepting them lets a FIN carry data the endpoint never sees. */
+    if (!(tcph->th_flags & TH_ACK)) {
+        SCLogDebug("ssn %p: FIN without ACK", ssn);
+        StreamTcpSetEvent(p, STREAM_FIN_INVALID_ACK);
+        return -1;
+    }
+
     if (PKT_IS_TOSERVER(p)) {
         SCLogDebug("ssn %p: pkt (%" PRIu32 ") is to server: SEQ %" PRIu32 ","
                    " ACK %" PRIu32 "",
@@ -3675,6 +3940,7 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
             return -1;
         }
         StreamTcpPacketSetState(p, ssn, TCP_CLOSE_WAIT);
+        StreamTcpStreamSetFin(&ssn->client, p);
         SCLogDebug("ssn %p: state changed to TCP_CLOSE_WAIT", ssn);
 
         /* if we accept the FIN, next_seq needs to reflect the FIN */
@@ -3689,12 +3955,16 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
         }
 
         /* Update the next_seq, in case if we have missed the client packet
-           and server has already received and acked it */
-        if (SEQ_LT(ssn->server.next_seq, ack))
+           and server has already received and acked it. Only if
+           the ACK flag is set, otherwise the ack value is not valid. */
+        if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->server.next_seq, ack))
             ssn->server.next_seq = ack;
 
         if (tcph->th_flags & TH_ACK)
             StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
+
+        /* keep the tracked right edge in sync with the window just read */
+        StreamTcpUpdateNextWin(ssn, &ssn->server, (ssn->server.last_ack + ssn->server.window));
 
         StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->client, p);
 
@@ -3727,6 +3997,7 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
         }
 
         StreamTcpPacketSetState(p, ssn, TCP_FIN_WAIT1);
+        StreamTcpStreamSetFin(&ssn->server, p);
         SCLogDebug("ssn %p: state changed to TCP_FIN_WAIT1", ssn);
 
         /* if we accept the FIN, next_seq needs to reflect the FIN */
@@ -3740,12 +4011,16 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
         }
 
         /* Update the next_seq, in case if we have missed the client packet
-           and server has already received and acked it */
-        if (SEQ_LT(ssn->client.next_seq, ack))
+           and server has already received and acked it. Only if
+           the ACK flag is set, otherwise the ack value is not valid. */
+        if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->client.next_seq, ack))
             ssn->client.next_seq = ack;
 
         if (tcph->th_flags & TH_ACK)
             StreamTcpUpdateLastAck(ssn, &ssn->client, ack);
+
+        /* keep the tracked right edge in sync with the window just read */
+        StreamTcpUpdateNextWin(ssn, &ssn->client, (ssn->client.last_ack + ssn->client.window));
 
         StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->server, p);
 
@@ -3842,6 +4117,7 @@ static int StreamTcpPacketStateFinWait1(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_TIME_WAIT);
+                StreamTcpStreamSetFin(&ssn->client, p);
                 SCLogDebug("ssn %p: state changed to TCP_TIME_WAIT", ssn);
 
                 ssn->server.window = window << ssn->server.wscale;
@@ -3904,6 +4180,7 @@ static int StreamTcpPacketStateFinWait1(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_TIME_WAIT);
+                StreamTcpStreamSetFin(&ssn->server, p);
                 SCLogDebug("ssn %p: state changed to TCP_TIME_WAIT", ssn);
 
                 ssn->client.window = window << ssn->client.wscale;
@@ -3961,6 +4238,7 @@ static int StreamTcpPacketStateFinWait1(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_CLOSING);
+                StreamTcpStreamSetFin(&ssn->client, p);
                 SCLogDebug("ssn %p: state changed to TCP_CLOSING", ssn);
 
                 ssn->server.window = window << ssn->server.wscale;
@@ -3971,8 +4249,9 @@ static int StreamTcpPacketStateFinWait1(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->server.next_seq - 1, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->server.next_seq - 1, ack))
                 ssn->server.next_seq = ack;
 
             if (SEQ_EQ(ssn->client.next_seq - 1, seq)) {
@@ -4016,6 +4295,7 @@ static int StreamTcpPacketStateFinWait1(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_CLOSING);
+                StreamTcpStreamSetFin(&ssn->server, p);
                 SCLogDebug("ssn %p: state changed to TCP_CLOSING", ssn);
 
                 ssn->client.window = window << ssn->client.wscale;
@@ -4026,8 +4306,9 @@ static int StreamTcpPacketStateFinWait1(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->client.next_seq - 1, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->client.next_seq - 1, ack))
                 ssn->client.next_seq = ack;
 
             if (SEQ_EQ(ssn->server.next_seq - 1, seq)) {
@@ -4288,6 +4569,7 @@ static int StreamTcpPacketStateFinWait2(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_TIME_WAIT);
+                StreamTcpStreamSetFin(&ssn->client, p);
                 SCLogDebug("ssn %p: state changed to TCP_TIME_WAIT", ssn);
 
                 if (SEQ_EQ(ssn->client.next_seq, seq)) {
@@ -4302,8 +4584,9 @@ static int StreamTcpPacketStateFinWait2(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->server.next_seq, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->server.next_seq, ack))
                 ssn->server.next_seq = ack;
 
             if (tcph->th_flags & TH_ACK)
@@ -4346,6 +4629,7 @@ static int StreamTcpPacketStateFinWait2(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_TIME_WAIT);
+                StreamTcpStreamSetFin(&ssn->server, p);
                 SCLogDebug("ssn %p: state changed to TCP_TIME_WAIT", ssn);
 
                 ssn->client.window = window << ssn->client.wscale;
@@ -4356,8 +4640,9 @@ static int StreamTcpPacketStateFinWait2(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->client.next_seq, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->client.next_seq, ack))
                 ssn->client.next_seq = ack;
 
             if (tcph->th_flags & TH_ACK)
@@ -4766,12 +5051,16 @@ static int StreamTcpPacketStateCloseWait(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->server.next_seq, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->server.next_seq, ack))
                 ssn->server.next_seq = ack;
 
             if (tcph->th_flags & TH_ACK)
                 StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
+
+            /* keep the tracked right edge in sync with the window just read */
+            StreamTcpUpdateNextWin(ssn, &ssn->server, (ssn->server.last_ack + ssn->server.window));
 
             StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->client, p);
             SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK "
@@ -4808,6 +5097,7 @@ static int StreamTcpPacketStateCloseWait(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_LAST_ACK);
+                StreamTcpStreamSetFin(&ssn->server, p);
                 SCLogDebug("ssn %p: state changed to TCP_LAST_ACK", ssn);
 
                 ssn->client.window = window << ssn->client.wscale;
@@ -4818,12 +5108,16 @@ static int StreamTcpPacketStateCloseWait(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->client.next_seq, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->client.next_seq, ack))
                 ssn->client.next_seq = ack;
 
             if (tcph->th_flags & TH_ACK)
                 StreamTcpUpdateLastAck(ssn, &ssn->client, ack);
+
+            /* keep the tracked right edge in sync with the window just read */
+            StreamTcpUpdateNextWin(ssn, &ssn->client, (ssn->client.last_ack + ssn->client.window));
 
             StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->server, p);
             SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK "
@@ -4891,6 +5185,9 @@ static int StreamTcpPacketStateCloseWait(
 
             StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
 
+            /* keep the tracked right edge in sync with the window just read */
+            StreamTcpUpdateNextWin(ssn, &ssn->server, (ssn->server.last_ack + ssn->server.window));
+
             StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->client, p);
             SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK "
                     "%" PRIu32 "", ssn, ssn->client.next_seq,
@@ -4942,6 +5239,9 @@ static int StreamTcpPacketStateCloseWait(
                 StreamTcpUpdateNextSeq(ssn, &ssn->server, (ssn->server.next_seq + p->payload_len));
 
             StreamTcpUpdateLastAck(ssn, &ssn->client, ack);
+
+            /* keep the tracked right edge in sync with the window just read */
+            StreamTcpUpdateNextWin(ssn, &ssn->client, (ssn->client.last_ack + ssn->client.window));
 
             StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->server, p);
             SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK "
@@ -5275,8 +5575,12 @@ static int StreamTcpPacketStateClosed(
             if (StreamTcpStateDispatch(tv, p, stt, ssn, ssn->pstate) < 0)
                 return -1;
             /* if state is still "closed", it wasn't updated by our dispatch. */
-            if (ssn->state == TCP_CLOSED)
+            if (ssn->state == TCP_CLOSED) {
                 ssn->state = ssn->pstate;
+                /* the bare assignment above leaves the flow on the closed state,
+                 * so on its closed timeout and logged as closed: bring it along. */
+                StreamTcpFlowStateUpdate(p, ssn);
+            }
         }
     }
     return 0;
@@ -5301,11 +5605,23 @@ static void StreamTcpPacketCheckPostRst(TcpSession *ssn, Packet *p)
     }
 
     if (ostream->flags & STREAMTCP_STREAM_FLAG_RST_RECV) {
-        SCLogDebug("regular packet %"PRIu64" from same sender as "
-                "the previous RST. Looks like it injected!", p->pcap_cnt);
-        ostream->flags &= ~STREAMTCP_STREAM_FLAG_RST_RECV;
-        ssn->flags &= ~STREAMTCP_FLAG_CLOSED_BY_RST;
-        StreamTcpSetEvent(p, STREAM_SUSPECTED_RST_INJECT);
+        SCLogDebug("regular packet %" PRIu64 " from same sender as "
+                   "the previous RST. Looks like it injected!",
+                p->pcap_cnt);
+        if (!(ssn->flags & STREAMTCP_FLAG_RST_INJECT_ALERTED)) {
+            ssn->flags |= STREAMTCP_FLAG_RST_INJECT_ALERTED;
+            StreamTcpSetEvent(p, STREAM_SUSPECTED_RST_INJECT);
+        }
+        /* Only disarm once the session actually resumed. Packets that take a
+         * skip path before the state dispatch - keep-alives, zero window probe
+         * acks, ignored window updates - reach here with the session still
+         * closed, so disarming there would drop the recovery for the rest of
+         * the session and let the injected RST win after all. */
+        if (ssn->state != TCP_CLOSED) {
+            ostream->flags &= ~STREAMTCP_STREAM_FLAG_RST_RECV;
+            ssn->flags &= ~STREAMTCP_FLAG_CLOSED_BY_RST;
+            ssn->flags &= ~STREAMTCP_FLAG_RST_INJECT_ALERTED;
+        }
         return;
     }
 }
@@ -5605,6 +5921,16 @@ static inline int StreamTcpStateDispatch(
 {
     DEBUG_VALIDATE_BUG_ON(ssn == NULL);
 
+    /* ACK is mandatory in the synchronized states (RFC 793). endpoints drop
+     * ACK-less FIN segments, their payload must not be reassembled. RST is
+     * handled by sequence number and stays with the state handlers. */
+    const TCPHdr *tcph = PacketGetTCP(p);
+    if (state >= TCP_ESTABLISHED && (tcph->th_flags & (TH_FIN | TH_ACK | TH_RST)) == TH_FIN) {
+        SCLogDebug("ssn %p: FIN without ACK in state %u", ssn, state);
+        StreamTcpSetEvent(p, STREAM_FIN_INVALID_ACK);
+        return -1;
+    }
+
     SCLogDebug("ssn: %p", ssn);
     switch (state) {
         case TCP_SYN_SENT:
@@ -5718,12 +6044,18 @@ int StreamTcpPacket (ThreadVars *tv, Packet *p, StreamTcpThread *stt,
             ssn->server.tcp_flags |= tcph->th_flags;
 
         /* check if we need to unset the ASYNC flag */
-        if (ssn->flags & STREAMTCP_FLAG_ASYNC &&
-            ssn->client.tcp_flags != 0 &&
-            ssn->server.tcp_flags != 0)
-        {
-            SCLogDebug("ssn %p: removing ASYNC flag as we have packets on both sides", ssn);
-            ssn->flags &= ~STREAMTCP_FLAG_ASYNC;
+        if (ssn->client.tcp_flags != 0 && ssn->server.tcp_flags != 0) {
+            if (ssn->flags & STREAMTCP_FLAG_ASYNC) {
+                SCLogDebug("ssn %p: removing ASYNC flag as we have packets on both sides", ssn);
+                ssn->flags &= ~STREAMTCP_FLAG_ASYNC;
+            }
+            /* since the session isn't really asymmetric, decrease the counter.
+             * We keep this outside the STREAMTCP_FLAG_ASYNC check because this would
+             * only be still set if the engine is tracking async_oneside */
+            if (ssn->flags & STREAMTCP_FLAG_ASYMMETRIC) {
+                StatsDecr(tv, stt->counter_tcp_asymmetric_sessions);
+                ssn->flags &= ~STREAMTCP_FLAG_ASYMMETRIC;
+            }
         }
     }
 
@@ -6174,6 +6506,7 @@ TmEcode StreamTcpThreadInit(ThreadVars *tv, void *initdata, void **data)
 
     stt->counter_tcp_wrong_thread = StatsRegisterCounter("tcp.pkt_on_wrong_thread", tv);
     stt->counter_tcp_ack_unseen_data = StatsRegisterCounter("tcp.ack_unseen_data", tv);
+    stt->counter_tcp_asymmetric_sessions = StatsRegisterCounter("tcp.asymmetric_sessions", tv);
 
     /* init reassembly ctx */
     stt->ra_ctx = StreamTcpReassembleInitThreadCtx(tv);
@@ -6191,6 +6524,8 @@ TmEcode StreamTcpThreadInit(ThreadVars *tv, void *initdata, void **data)
     stt->ra_ctx->counter_tcp_segment_from_pool = StatsRegisterCounter("tcp.segment_from_pool", tv);
     stt->ra_ctx->counter_tcp_stream_depth = StatsRegisterCounter("tcp.stream_depth_reached", tv);
     stt->ra_ctx->counter_tcp_reass_gap = StatsRegisterCounter("tcp.reassembly_gap", tv);
+    stt->ra_ctx->counter_tcp_reass_region_cap =
+            StatsRegisterCounter("tcp.reassembly_region_cap", tv);
     stt->ra_ctx->counter_tcp_reass_overlap = StatsRegisterCounter("tcp.overlap", tv);
     stt->ra_ctx->counter_tcp_reass_overlap_diff_data = StatsRegisterCounter("tcp.overlap_diff_data", tv);
 
@@ -6244,6 +6579,23 @@ TmEcode StreamTcpThreadDeinit(ThreadVars *tv, void *data)
 
     SCFree(stt);
     SCReturnInt(TM_ECODE_OK);
+}
+
+/** \brief Linux resets at rcv_nxt; once it holds the sender's FIN that is the FIN's
+ *         seq + 1, and in CLOSE_WAIT, LAST_ACK or CLOSING the FIN's seq too
+ *         (tcp_reset_check()) */
+static bool StreamTcpRstLinuxSeq(const TcpSession *ssn, const Packet *p, uint32_t seq)
+{
+    const TcpStream *sender = PKT_IS_TOSERVER(p) ? &ssn->client : &ssn->server;
+    const TcpStream *receiver = PKT_IS_TOSERVER(p) ? &ssn->server : &ssn->client;
+    if (!sender->fin_seen)
+        return SEQ_EQ(seq, sender->next_seq);
+    /* rcv_nxt once the FIN arrived, whether next_seq counts it or not */
+    if (SEQ_EQ(seq, sender->fin_seq + 1))
+        return true;
+    /* the receiver leaves LAST_ACK and CLOSING once its own FIN is acked */
+    return SEQ_EQ(seq, sender->fin_seq) &&
+           !(receiver->fin_seen && SEQ_GT(receiver->last_ack, receiver->fin_seq));
 }
 
 /**
@@ -6334,6 +6686,7 @@ static int StreamTcpValidateRst(TcpSession *ssn, Packet *p)
         }
         SCLogDebug("ssn %p: setting STREAMTCP_STREAM_FLAG_RST_RECV on receiver stream", ssn);
         receiver_stream->flags |= STREAMTCP_STREAM_FLAG_RST_RECV;
+        ssn->flags &= ~STREAMTCP_FLAG_RST_INJECT_ALERTED;
     }
 
     if (ssn->flags & STREAMTCP_FLAG_ASYNC) {
@@ -6377,7 +6730,6 @@ static int StreamTcpValidateRst(TcpSession *ssn, Packet *p)
             }
             break;
         case OS_POLICY_OLD_LINUX:
-        case OS_POLICY_LINUX:
         case OS_POLICY_SOLARIS:
             if(PKT_IS_TOSERVER(p)){
                 if (SEQ_GEQ((seq + p->payload_len),
@@ -6405,6 +6757,42 @@ static int StreamTcpValidateRst(TcpSession *ssn, Packet *p)
                             seq, ssn->server.next_seq);
                     return 0;
                 }
+            }
+            break;
+        /* Linux >= 3.6 follows RFC 5961 3.2: only an exact rcv_nxt match
+         * resets the connection, anything else is answered with a challenge
+         * ACK. next_seq is the highest sequence number seen, not rcv_nxt,
+         * so the SYN_RECV request socket case is handled explicitly. */
+        case OS_POLICY_LINUX:
+            if (PKT_IS_TOSERVER(p)) {
+                /* SYN_RECV: a request socket validates the RST against the
+                 * window (tcp_check_req) and requires the ACK to confirm the
+                 * SYN/ACK, if it has one. */
+                if (ssn->state == TCP_SYN_RECV &&
+                        (!(tcph->th_flags & TH_ACK) ||
+                                SEQ_EQ(TCP_GET_RAW_ACK(tcph), ssn->server.isn + 1)) &&
+                        SEQ_GEQ(seq + p->payload_len, ssn->client.last_ack) &&
+                        SEQ_LT(seq, ssn->client.next_seq + ssn->client.window)) {
+                    SCLogDebug("reset is valid (SYN_RECV window) Packet SEQ: %" PRIu32 "", seq);
+                    return 1;
+                }
+                if (StreamTcpRstLinuxSeq(ssn, p, seq)) {
+                    SCLogDebug("reset is Valid! Packet SEQ: %" PRIu32 "", seq);
+                    return 1;
+                }
+                SCLogDebug("reset is not valid! Packet SEQ: %" PRIu32 " and "
+                           "server SEQ: %" PRIu32 "",
+                        seq, ssn->client.next_seq);
+                return 0;
+            } else { /* implied to client */
+                if (StreamTcpRstLinuxSeq(ssn, p, seq)) {
+                    SCLogDebug("reset is valid! Packet SEQ: %" PRIu32 "", seq);
+                    return 1;
+                }
+                SCLogDebug("reset is not valid! Packet SEQ: %" PRIu32 " and "
+                           "client SEQ: %" PRIu32 "",
+                        seq, ssn->server.next_seq);
+                return 0;
             }
             break;
         default:

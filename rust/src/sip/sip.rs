@@ -58,6 +58,7 @@ pub enum SIPEvent {
     IncompleteData,
     InvalidData,
     HeadersTooLong,
+    InvalidHeaderValue,
 }
 
 #[derive(Default)]
@@ -144,6 +145,9 @@ impl SIPState {
         match parse_request(input) {
             Ok((_, request)) => {
                 let mut tx = self.new_tx(Direction::ToServer);
+                if request.invalid_header_value {
+                    tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                }
                 sip_frames_ts(flow, &stream_slice, &request, tx.id);
                 tx.request = Some(request);
                 if let Ok((_, req_line)) = sip_take_line(input) {
@@ -225,6 +229,9 @@ impl SIPState {
             match parse_request(start) {
                 Ok((rem, request)) => {
                     let mut tx = self.new_tx(Direction::ToServer);
+                    if request.invalid_header_value {
+                        tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                    }
                     let tx_id = tx.id;
                     sip_frames_ts(flow, &stream_slice, &request, tx_id);
                     tx.request = Some(request);
@@ -281,6 +288,9 @@ impl SIPState {
         match parse_response(input) {
             Ok((_, response)) => {
                 let mut tx = self.new_tx(Direction::ToClient);
+                if response.invalid_header_value {
+                    tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                }
                 sip_frames_tc(flow, &stream_slice, &response, tx.id);
                 tx.response = Some(response);
                 if let Ok((_, resp_line)) = sip_take_line(input) {
@@ -327,6 +337,9 @@ impl SIPState {
             match parse_response(start) {
                 Ok((rem, response)) => {
                     let mut tx = self.new_tx(Direction::ToClient);
+                    if response.invalid_header_value {
+                        tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                    }
                     let tx_id = tx.id;
                     sip_frames_tc(flow, &stream_slice, &response, tx_id);
                     tx.response = Some(response);
@@ -543,15 +556,23 @@ unsafe extern "C" fn sip_parse_response_tcp(
     state.parse_response_tcp(flow, stream_slice)
 }
 
+// enough for the longest probed method, the separator and the scheme
+const SIP_PROBE_MAX_LEN: u16 = 32;
+
 unsafe extern "C" fn sip_probing_parser(
-    _f: *const Flow, _direction: u8, input: *const u8, input_len: u32, _rdir: *mut u8,
+    _f: *const Flow, _direction: u8, input: *const u8, input_len: u32, rdir: *mut u8,
 ) -> AppProto {
     if input.is_null() || input_len == 0 {
         return ALPROTO_UNKNOWN;
     }
     let buf = std::slice::from_raw_parts(input, input_len as usize);
     match sip_probe_protocol(buf) {
-        Ok(_) => ALPROTO_SIP,
+        Ok(_) => {
+            // only registered with the request patterns: a request may be
+            // seen first in the other direction when picked up midstream
+            *rdir = Direction::ToServer.into();
+            ALPROTO_SIP
+        }
         Err(Err::Incomplete(_)) => ALPROTO_UNKNOWN,
         Err(_) => ALPROTO_FAILED,
     }
@@ -603,7 +624,7 @@ fn register_pattern_probe(proto: u8) -> i8 {
                 Direction::ToServer as u8,
                 Some(sip_probing_parser),
                 0,
-                0,
+                SIP_PROBE_MAX_LEN,
             );
         }
 

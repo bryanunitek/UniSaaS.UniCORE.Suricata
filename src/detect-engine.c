@@ -37,6 +37,9 @@
 #include "app-layer-htp.h"
 
 #include "detect-parse.h"
+#ifdef UNITTESTS
+#include "detect-engine-inspect-buffer.h"
+#endif
 #include "detect-engine-sigorder.h"
 
 #include "detect-engine-build.h"
@@ -3408,6 +3411,16 @@ error:
     return TM_ECODE_FAILED;
 }
 
+/** \brief does the rule set have '=>' rules that inspect both directions in one pass */
+static bool DetectEngineHasBothDirRules(const DetectEngineCtx *de_ctx)
+{
+    for (const Signature *s = de_ctx->sig_list; s != NULL; s = s->next) {
+        if (s->flags & SIG_FLAG_TXBOTHDIR)
+            return true;
+    }
+    return false;
+}
+
 /** \internal
  *  \brief Helper for DetectThread setup functions
  */
@@ -3464,6 +3477,25 @@ static TmEcode ThreadCtxDoInit (DetectEngineCtx *de_ctx, DetectEngineThreadCtx *
     }
     det_ctx->inspect.to_clear_idx = 0;
 
+    const bool has_bothdir = DetectEngineHasBothDirRules(de_ctx);
+
+    /* a '=>' rule runs the engines of the other direction in this pass, and
+     * refetching a buffer for another direction is not idempotent for
+     * streaming getters, so those engines get their own buffer set */
+    if (has_bothdir) {
+        det_ctx->inspect.xdir_buffers =
+                SCCalloc(det_ctx->inspect.buffers_size, sizeof(InspectionBuffer));
+        if (det_ctx->inspect.xdir_buffers == NULL) {
+            return TM_ECODE_FAILED;
+        }
+        det_ctx->inspect.xdir_to_clear_queue =
+                SCCalloc(det_ctx->inspect.buffers_size, sizeof(uint32_t));
+        if (det_ctx->inspect.xdir_to_clear_queue == NULL) {
+            return TM_ECODE_FAILED;
+        }
+        det_ctx->inspect.xdir_to_clear_idx = 0;
+    }
+
     det_ctx->multi_inspect.buffers_size = de_ctx->buffer_type_id;
     det_ctx->multi_inspect.buffers = SCCalloc(det_ctx->multi_inspect.buffers_size, sizeof(InspectionBufferMultipleForList));
     if (det_ctx->multi_inspect.buffers == NULL) {
@@ -3475,6 +3507,19 @@ static TmEcode ThreadCtxDoInit (DetectEngineCtx *de_ctx, DetectEngineThreadCtx *
     }
     det_ctx->multi_inspect.to_clear_idx = 0;
 
+    if (has_bothdir) {
+        det_ctx->multi_inspect.xdir_buffers = SCCalloc(
+                det_ctx->multi_inspect.buffers_size, sizeof(InspectionBufferMultipleForList));
+        if (det_ctx->multi_inspect.xdir_buffers == NULL) {
+            return TM_ECODE_FAILED;
+        }
+        det_ctx->multi_inspect.xdir_to_clear_queue =
+                SCCalloc(det_ctx->multi_inspect.buffers_size, sizeof(uint32_t));
+        if (det_ctx->multi_inspect.xdir_to_clear_queue == NULL) {
+            return TM_ECODE_FAILED;
+        }
+        det_ctx->multi_inspect.xdir_to_clear_idx = 0;
+    }
 
     DetectEngineThreadCtxInitKeywords(de_ctx, det_ctx);
     DetectEngineThreadCtxInitGlobalKeywords(det_ctx);
@@ -3743,6 +3788,15 @@ static void DetectEngineThreadCtxFree(DetectEngineThreadCtx *det_ctx)
     if (det_ctx->inspect.to_clear_queue) {
         SCFree(det_ctx->inspect.to_clear_queue);
     }
+    if (det_ctx->inspect.xdir_buffers) {
+        for (uint32_t i = 0; i < det_ctx->inspect.buffers_size; i++) {
+            InspectionBufferFree(&det_ctx->inspect.xdir_buffers[i]);
+        }
+        SCFree(det_ctx->inspect.xdir_buffers);
+    }
+    if (det_ctx->inspect.xdir_to_clear_queue) {
+        SCFree(det_ctx->inspect.xdir_to_clear_queue);
+    }
     if (det_ctx->multi_inspect.buffers) {
         for (uint32_t i = 0; i < det_ctx->multi_inspect.buffers_size; i++) {
             InspectionBufferMultipleForList *fb = &det_ctx->multi_inspect.buffers[i];
@@ -3755,6 +3809,19 @@ static void DetectEngineThreadCtxFree(DetectEngineThreadCtx *det_ctx)
     }
     if (det_ctx->multi_inspect.to_clear_queue) {
         SCFree(det_ctx->multi_inspect.to_clear_queue);
+    }
+    if (det_ctx->multi_inspect.xdir_buffers) {
+        for (uint32_t i = 0; i < det_ctx->multi_inspect.buffers_size; i++) {
+            InspectionBufferMultipleForList *fb = &det_ctx->multi_inspect.xdir_buffers[i];
+            for (uint32_t x = 0; x < fb->size; x++) {
+                InspectionBufferFree(&fb->inspection_buffers[x]);
+            }
+            SCFree(fb->inspection_buffers);
+        }
+        SCFree(det_ctx->multi_inspect.xdir_buffers);
+    }
+    if (det_ctx->multi_inspect.xdir_to_clear_queue) {
+        SCFree(det_ctx->multi_inspect.xdir_to_clear_queue);
     }
 
     DetectEngineThreadCtxDeinitGlobalKeywords(det_ctx);
@@ -5483,5 +5550,6 @@ void DetectEngineRegisterTests(void)
     UtRegisterTest("DetectEngineTest04", DetectEngineTest04);
     UtRegisterTest("DetectEngineTest08", DetectEngineTest08);
     UtRegisterTest("DetectEngineTest09", DetectEngineTest09);
+    DetectEngineInspectBufferRegisterTests();
 #endif
 }

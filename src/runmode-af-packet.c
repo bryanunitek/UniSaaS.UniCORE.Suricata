@@ -1,4 +1,4 @@
-/* Copyright (C) 2011-2025 Open Information Security Foundation
+/* Copyright (C) 2011-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -218,7 +218,7 @@ static void *ParseAFPConfig(const char *iface)
     aconf->block_size = getpagesize() << AFP_BLOCK_SIZE_DEFAULT_ORDER;
     aconf->v2_block_size = 0;
 #ifdef HAVE_PACKET_EBPF
-    aconf->ebpf_t_config.cpus_count = UtilCpuGetNumProcessorsConfigured();
+    aconf->ebpf_t_config.cpus_count = EBPFGetPossibleCPUs();
 #endif
 
     /* Find initial node */
@@ -473,6 +473,7 @@ static void *ParseAFPConfig(const char *iface)
 #ifdef HAVE_PACKET_EBPF
             SCLogConfig("%s: using bypass kernel functionality for AF_PACKET", aconf->iface);
             aconf->flags |= AFP_BYPASS;
+            aconf->ebpf_t_config.flags |= EBPF_BYPASS;
             BypassedFlowManagerRegisterUpdateFunc(EBPFUpdateFlow, NULL);
 #else
             SCLogError("%s: bypass set but eBPF support is not built-in", iface);
@@ -505,6 +506,7 @@ static void *ParseAFPConfig(const char *iface)
         if (conf_val) {
             SCLogConfig("%s: using bypass kernel functionality for AF_PACKET", aconf->iface);
             aconf->flags |= AFP_XDPBYPASS;
+            aconf->ebpf_t_config.flags |= EBPF_BYPASS;
             /* if maps are pinned we need to read them at start */
             if (aconf->ebpf_t_config.flags & EBPF_PINNED_MAPS) {
                 RunModeEnablesBypassManager();

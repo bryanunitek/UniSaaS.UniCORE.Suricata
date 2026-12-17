@@ -951,6 +951,8 @@ const char *PacketDropReasonToString(enum PacketDropReason r)
             return "threshold detection_filter";
         case PKT_DROP_REASON_NFQ_ERROR:
             return "nfq error";
+        case PKT_DROP_REASON_CAPTURE_ERROR:
+            return "capture error";
         case PKT_DROP_REASON_INNER_PACKET:
             return "tunnel packet drop";
         case PKT_DROP_REASON_FW_RULES:
@@ -1007,6 +1009,8 @@ static const char *PacketDropReasonToJsonString(enum PacketDropReason r)
             return "ips.drop_reason.threshold_detection_filter";
         case PKT_DROP_REASON_NFQ_ERROR:
             return "ips.drop_reason.nfq_error";
+        case PKT_DROP_REASON_CAPTURE_ERROR:
+            return "ips.drop_reason.capture_error";
         case PKT_DROP_REASON_INNER_PACKET:
             return "ips.drop_reason.tunnel_packet_drop";
         case PKT_DROP_REASON_FW_RULES:
@@ -1053,6 +1057,13 @@ static bool VerdictByFirewall(const Packet *p)
     return false;
 }
 
+static bool PacketBypassed(const Packet *p)
+{
+    if ((p->flags & PKT_FW_BYPASSED) != 0)
+        return true;
+    return false;
+}
+
 void CaptureStatsUpdate(ThreadVars *tv, const Packet *p)
 {
     if (!EngineModeIsIPS() || PKT_IS_PSEUDOPKT(p))
@@ -1086,7 +1097,9 @@ void CaptureStatsUpdate(ThreadVars *tv, const Packet *p)
             }
         } else if (PacketCheckAction(p, ACTION_ACCEPT)) {
             StatsIncr(tv, s->counter_fw_accepted);
-            StatsIncr(tv, s->counter_ips_accepted);
+            /* A packet bypassed by the firewall isn't seen by IPS */
+            if (!PacketBypassed(p))
+                StatsIncr(tv, s->counter_ips_accepted);
         }
     } else {
         if (unlikely(PacketCheckAction(p, ACTION_REJECT_ANY))) {
